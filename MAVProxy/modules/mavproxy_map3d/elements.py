@@ -30,6 +30,25 @@ MISSION_CIRCLE_SEGMENTS = 64
 MISSION_ARROW_COUNT = 60
 MISSION_ARROW_PIXELS = 22.0
 
+# corridor graph nodes by MAV_CORRIDOR_NODE_TYPE: waypoint, nest, divert
+# site, ditch site
+CORRIDOR_NODE_COLOURS = {
+    0: (0.3, 0.6, 1.0),
+    1: (0.0, 1.0, 0.0),
+    2: (1.0, 0.85, 0.0),
+    3: (1.0, 0.25, 0.25),
+}
+CORRIDOR_EDGE_COLOUR = (0.0, 0.8, 1.0)
+CORRIDOR_NODE_OPACITY = 0.35
+CORRIDOR_EDGE_OPACITY = 0.25
+CORRIDOR_EDGE_OUTLINE_OPACITY = 0.7
+# length of the dashes along a one-way edge's centreline (m)
+CORRIDOR_DASH_LENGTH = 8.0
+# nodes and edges with no size are drawn this big
+CORRIDOR_MIN_RADIUS = 2.0
+CORRIDOR_RESOLUTION = 32
+CORRIDOR_NODE_TYPE_NAMES = {0: 'waypoint', 1: 'nest', 2: 'divert', 3: 'ditch'}
+
 # FlightCoach/Flight Plotter, Artur Uzieblo: js/geometries/RibbonMesh.js.
 # Top and underside palettes in 15 degree pilot-roll bands, then the right
 # (green) and left (red) edges. Ribbon thickness is wingspan / 15.
@@ -241,6 +260,33 @@ def _polyline(points_enu, colour, width, dashed=False):
     actor.GetProperty().SetLighting(False)
     if dashed:
         actor.GetProperty().SetLineStipplePattern(0xF0F0)
+    return actor
+
+
+def _dashes(p0, p1, colour, width, dash):
+    '''a dashed line from p0 to p1 (ENU), drawn as separate dashes of
+    length dash with gaps of the same length, as line stippling is not
+    drawn by recent VTK'''
+    length = math.sqrt(sum((b - a) ** 2 for (a, b) in zip(p0, p1)))
+    count = max(1, int(length / (2 * dash)))
+    vpts = vtk.vtkPoints()
+    lines = vtk.vtkCellArray()
+    for i in range(count):
+        for f in (2 * i / (2.0 * count), (2 * i + 1) / (2.0 * count)):
+            vpts.InsertNextPoint(*[a + f * (b - a) for (a, b) in zip(p0, p1)])
+        lines.InsertNextCell(2)
+        lines.InsertCellPoint(2 * i)
+        lines.InsertCellPoint(2 * i + 1)
+    poly = vtk.vtkPolyData()
+    poly.SetPoints(vpts)
+    poly.SetLines(lines)
+    mapper = vtk.vtkPolyDataMapper()
+    mapper.SetInputData(poly)
+    actor = vtk.vtkActor()
+    actor.SetMapper(mapper)
+    actor.GetProperty().SetColor(*colour)
+    actor.GetProperty().SetLineWidth(width)
+    actor.GetProperty().SetLighting(False)
     return actor
 
 
@@ -486,6 +532,115 @@ def _label(point_enu, text, colour, size=MISSION_LABEL_SIZE):
     return actor
 
 
+def _surface_actor(source, colour, opacity, zexag):
+    '''a translucent surface of a shape built at true scale, stretched
+    vertically like the terrain'''
+    mapper = vtk.vtkPolyDataMapper()
+    mapper.SetInputConnection(source.GetOutputPort())
+    actor = vtk.vtkActor()
+    actor.SetMapper(mapper)
+    actor.SetScale(1.0, 1.0, zexag)
+    prop = actor.GetProperty()
+    prop.SetColor(*colour)
+    prop.SetOpacity(opacity)
+    return actor
+
+
+def _upright_cylinder(centre, radius, half_height, colour, opacity, zexag):
+    '''closed upright cylinder around an unexaggerated ENU centre'''
+    line = vtk.vtkLineSource()
+    line.SetPoint1(centre[0], centre[1], centre[2] - half_height)
+    line.SetPoint2(centre[0], centre[1], centre[2] + half_height)
+    tube = vtk.vtkTubeFilter()
+    tube.SetInputConnection(line.GetOutputPort())
+    tube.SetRadius(radius)
+    tube.SetNumberOfSides(CORRIDOR_RESOLUTION)
+    tube.CappingOn()
+    return _surface_actor(tube, colour, opacity, zexag)
+
+
+def _box_tube_corners(p0, p1, half_width, half_height):
+    '''corners of a tube of rectangular section around the ENU segment
+    p0-p1, extending half_width to either side horizontally and
+    half_height above and below: four at each end, going round the
+    section.  A vertical segment gets a square section of half_width,
+    extended half_height beyond its ends'''
+    (dx, dy) = (p1[0] - p0[0], p1[1] - p0[1])
+    horizontal = math.hypot(dx, dy)
+    if horizontal > 1.0e-3:
+        side = (-dy / horizontal * half_width, dx / horizontal * half_width, 0.0)
+        up = (0.0, 0.0, half_height)
+        ends = (p0, p1)
+    else:
+        side = (half_width, 0.0, 0.0)
+        up = (0.0, half_width, 0.0)
+        (low, high) = (p0, p1) if p0[2] <= p1[2] else (p1, p0)
+        ends = ((low[0], low[1], low[2] - half_height),
+                (high[0], high[1], high[2] + half_height))
+    corners = []
+    for end in ends:
+        for (s, u) in ((-1, -1), (1, -1), (1, 1), (-1, 1)):
+            corners.append((end[0] + s * side[0] + u * up[0],
+                            end[1] + s * side[1] + u * up[1],
+                            end[2] + s * side[2] + u * up[2]))
+    return corners
+
+
+def _box_tube(p0, p1, half_width, half_height, colour, opacity, zexag):
+    '''open-ended translucent tube of rectangular section around the
+    unexaggerated ENU segment p0-p1 (see _box_tube_corners)'''
+    vpts = vtk.vtkPoints()
+    for corner in _box_tube_corners(p0, p1, half_width, half_height):
+        vpts.InsertNextPoint(*corner)
+    polys = vtk.vtkCellArray()
+    for i in range(4):
+        j = (i + 1) % 4
+        polys.InsertNextCell(4)
+        for k in (i, j, j + 4, i + 4):
+            polys.InsertCellPoint(k)
+    poly = vtk.vtkPolyData()
+    poly.SetPoints(vpts)
+    poly.SetPolys(polys)
+    mapper = vtk.vtkPolyDataMapper()
+    mapper.SetInputData(poly)
+    actor = vtk.vtkActor()
+    actor.SetMapper(mapper)
+    actor.SetScale(1.0, 1.0, zexag)
+    prop = actor.GetProperty()
+    prop.SetColor(*colour)
+    prop.SetOpacity(opacity)
+    return actor
+
+
+def _box_tube_outline(p0, p1, half_width, half_height, colour, zexag):
+    '''the edges of the tube _box_tube draws: its four long edges and
+    the rectangle at each end, so its section shows from any angle'''
+    vpts = vtk.vtkPoints()
+    for corner in _box_tube_corners(p0, p1, half_width, half_height):
+        vpts.InsertNextPoint(*corner)
+    lines = vtk.vtkCellArray()
+    for i in range(4):
+        j = (i + 1) % 4
+        for (a, b) in ((i, i + 4), (i, j), (i + 4, j + 4)):
+            lines.InsertNextCell(2)
+            lines.InsertCellPoint(a)
+            lines.InsertCellPoint(b)
+    poly = vtk.vtkPolyData()
+    poly.SetPoints(vpts)
+    poly.SetLines(lines)
+    mapper = vtk.vtkPolyDataMapper()
+    mapper.SetInputData(poly)
+    actor = vtk.vtkActor()
+    actor.SetMapper(mapper)
+    actor.SetScale(1.0, 1.0, zexag)
+    prop = actor.GetProperty()
+    prop.SetColor(*colour)
+    prop.SetOpacity(CORRIDOR_EDGE_OUTLINE_OPACITY)
+    prop.SetLineWidth(1.5)
+    prop.SetLighting(False)
+    return actor
+
+
 def _points(points_enu, colour, size):
     vpts = vtk.vtkPoints()
     verts = vtk.vtkCellArray()
@@ -526,6 +681,7 @@ class ElementManager:
         self.terrain_height = None
         self.fence = []
         self.rally = []
+        self.corridor = ([], [])
         self.fence_geometry = None
         self.kml_features = []
         self.kml_geometry = None
@@ -785,6 +941,7 @@ class ElementManager:
             return
         self.mission_labelled = enable
         self.refresh_mission()
+        self.refresh_corridor()
 
     def set_mission_label_size(self, size):
         '''how big those labels are drawn, in points on the screen'''
@@ -795,6 +952,7 @@ class ElementManager:
         self.mission_label_size = size
         if self.mission_labelled:
             self.refresh_mission()
+            self.refresh_corridor()
 
     def refresh_mission(self):
         '''rebuild the mission actors from the last mission drawn'''
@@ -1051,6 +1209,60 @@ class ElementManager:
                              self.home_amsl + alt if amsl is None else amsl)
                    for (lat, lon, amsl, alt) in self.rally]
         self._replace('rally', [_points(markers, (0.4, 0.8, 1.0), 12)])
+
+    def set_corridor(self, nodes, edges):
+        '''nodes: (lat, lon, amsl, radius, half_height, type, id); edges:
+        (from, to, half_width, half_height) with from and to indexes into
+        nodes'''
+        self.corridor = (list(nodes), list(edges))
+        self.refresh_corridor()
+
+    def refresh_corridor(self):
+        '''each node is an upright cylinder and each edge a tube of
+        rectangular section, with the centreline drawn through it; an
+        edge flown one way only has a dashed centreline'''
+        (nodes, edges) = self.corridor
+        actors = []
+        centres = [enu(n[0], n[1], n[2], self.lat0, self.lon0) for n in nodes]
+        pairs = set((e[0], e[1]) for e in edges)
+        drawn = set()
+        for (node_from, node_to, half_width, half_height) in edges:
+            if node_from >= len(nodes) or node_to >= len(nodes):
+                continue
+            key = tuple(sorted((node_from, node_to)))
+            if key in drawn:
+                continue
+            drawn.add(key)
+            (p0, p1) = (centres[node_from], centres[node_to])
+            half_width = max(half_width, CORRIDOR_MIN_RADIUS)
+            half_height = max(half_height, CORRIDOR_MIN_RADIUS)
+            actors.append(_box_tube(p0, p1, half_width, half_height,
+                                    CORRIDOR_EDGE_COLOUR,
+                                    CORRIDOR_EDGE_OPACITY, self.zexag))
+            actors.append(_box_tube_outline(p0, p1, half_width, half_height,
+                                            CORRIDOR_EDGE_COLOUR, self.zexag))
+            one_way = (node_to, node_from) not in pairs
+            centreline = [(p[0], p[1], p[2] * self.zexag) for p in (p0, p1)]
+            if one_way:
+                actors.append(_dashes(centreline[0], centreline[1], CORRIDOR_EDGE_COLOUR, 2,
+                                      CORRIDOR_DASH_LENGTH))
+            else:
+                actors.append(_polyline(centreline, CORRIDOR_EDGE_COLOUR, 2))
+        for ((_, _, _, radius, half_height, node_type, _), centre) in zip(nodes, centres):
+            colour = CORRIDOR_NODE_COLOURS.get(node_type, (1.0, 1.0, 1.0))
+            actors.append(_upright_cylinder(centre,
+                                            max(radius, CORRIDOR_MIN_RADIUS),
+                                            max(half_height, CORRIDOR_MIN_RADIUS),
+                                            colour, CORRIDOR_NODE_OPACITY, self.zexag))
+        if self.mission_labelled:
+            for ((_, _, _, _, half_height, node_type, node_id), centre) in zip(nodes, centres):
+                colour = CORRIDOR_NODE_COLOURS.get(node_type, (1.0, 1.0, 1.0))
+                top = (centre[0], centre[1],
+                       (centre[2] + max(half_height, CORRIDOR_MIN_RADIUS)) * self.zexag)
+                name = CORRIDOR_NODE_TYPE_NAMES.get(node_type, '?')
+                actors.append(_label(top, '%u %s' % (node_id, name), colour,
+                                     self.mission_label_size))
+        self._replace('corridor', actors)
 
     def refresh_vehicle(self):
         if self.vehicle_pose is None:
