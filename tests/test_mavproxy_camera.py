@@ -9,6 +9,7 @@ from pathlib import Path
 import sys
 import time
 from types import SimpleNamespace
+import struct
 import unittest
 from unittest import mock
 
@@ -159,6 +160,21 @@ def thermal_range(**overrides):
                   max=80.0, max_point_x=.5, max_point_y=.5)
     fields.update(overrides)
     return Message("CAMERA_THERMAL_RANGE", **fields)
+
+
+# the packet the camera's own encoder test checks
+DETECTION_GOLDEN = bytes.fromhex(
+    "010001000100ff00401261018b600600c3b2a100040302019efeebea12cfe858002012440000c07f"
+    "0000c07f0000c07f0000c07f0000c07f0040554300004c410000c07f0000c07f0000c07f0000c07f")
+
+
+def detection(object_id=1, flags=0, time_boot_ms=1000, lat=-35.3632610, lon=149.1652370, peak=182.4,
+              version=1, device=0, h_acc=math.nan, length=80, kind=68, objtype=1, utc=0, **source):
+    nan = math.nan
+    payload = struct.pack('<BBHHBxQIIiif5f6f', version, device, objtype, flags, 255, utc, time_boot_ms, object_id,
+                          round(lat * 1e7), round(lon * 1e7), 584.5, h_acc, nan, nan, nan, nan,
+                          peak, 12.75, nan, nan, nan, nan)
+    return Message("DATA96", type=kind, len=length, data=list(payload) + [0] * 16, **source)
 
 
 class CameraModuleTest(unittest.TestCase):
@@ -1118,6 +1134,262 @@ class CameraModuleTest(unittest.TestCase):
         self.assertFalse(self.hotspot_icons(second))
         self.module.hotspots.idle()
         self.assertFalse(self.hotspot_icons())
+
+    def detect_icons(self, display=None):
+        display = self.state.map if display is None else display
+        return {key: obj for key, obj in display.objects.items()
+                if key.startswith("CameraDetect_")}
+
+    def detect_labels(self, display=None):
+        return sorted(obj.label for obj in self.detect_icons(display).values())
+
+    def test_detection_golden_packet(self):
+        from MAVProxy.modules.mavproxy_camera import detections
+        found = detections.decode(Message("DATA96", type=68, len=80, data=list(DETECTION_GOLDEN) + [0] * 16))
+        self.assertEqual((found.version, found.camera_device_id, found.type, found.flags, found.level),
+                         (1, 0, 1, 1, 255))
+        self.assertEqual((found.time_utc, found.time_boot_ms, found.object_id),
+                         (1795000000123456, 0x00a1b2c3, 0x01020304))
+        self.assertAlmostEqual(found.lat, -35.3632610, places=7)
+        self.assertAlmostEqual(found.lon, 149.1652370, places=7)
+        self.assertEqual((found.alt, found.peak, found.data[1]), (584.5, 213.25, 12.75))
+        self.assertTrue(all(math.isnan(v) for v in (found.h_acc, found.radius, found.vel_n, found.vel_e,
+                                                    found.heading) + tuple(found.data[2:])))
+        self.assertFalse(found.lost)
+        for bad in (detection(kind=71), detection(length=52), detection(version=2),
+                    detection(lat=0, lon=0), detection(lat=95)):
+            self.assertIsNone(detections.decode(bad))
+
+    @mock.patch("MAVProxy.modules.lib.mp_util.has_wxpython", True)
+    @mock.patch("MAVProxy.modules.mavproxy_camera.detections.time")
+    def test_detection_marker_lifecycle(self, clock):
+        clock.monotonic.return_value = 0
+        self.state.map = FakeMap()
+        idle = self.module.detections.idle
+        # a camera that has not been discovered is ignored
+        self.module.mavlink_packet(detection(flags=1))
+        self.module.mavlink_packet(camera_information())
+        camera = self.module.cameras[(1, 100)]
+        self.assertFalse(camera.detect_enabled)
+        self.module.mavlink_packet(detection(flags=1))
+        idle()
+        self.assertFalse(self.detect_icons())
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            self.module.cmd_camera(["detect", "bad"])
+            self.assertIn("Camera command error", output.getvalue())
+        self.module.cmd_camera(["detect", "on"])
+        self.assertTrue(camera.detect_enabled)
+        with mock.patch("MAVProxy.modules.lib.mp_util.has_wxpython", False):
+            self.module.mavlink_packet(detection(flags=1))
+            self.assertFalse(self.module.detections.markers)
+        with mock.patch.object(self.state.map, "icon", wraps=self.state.map.icon) as icon:
+            self.module.mavlink_packet(detection(flags=1))
+            idle()
+            icon.assert_called_once_with("camera-small-red.png")
+        marker = next(iter(self.detect_icons().values()))
+        self.assertEqual(marker.label, "D1 182C")
+        self.assertEqual(marker.layer, "Thermal objects")
+        self.assertGreater(marker.layer, "Thermal hotspots")  # layers draw in name order
+        self.assertAlmostEqual(marker.latlon[0], -35.3632610, places=6)
+        # no uncertainty circle without h_acc
+        self.assertFalse([k for k in self.state.map.objects if k.startswith("CameraDetectArea_")])
+        # an update moves the same marker
+        self.module.mavlink_packet(detection(time_boot_ms=2000, lat=-35.3633, peak=190.2))
+        idle()
+        marker = next(iter(self.detect_icons().values()))
+        self.assertEqual((len(self.detect_icons()), marker.label), (1, "D1 190C"))
+        self.assertAlmostEqual(marker.latlon[0], -35.3633, places=6)
+        # lost: the marker stays, in brackets
+        self.module.mavlink_packet(detection(flags=2, time_boot_ms=2000, lat=-35.3633, peak=190.2))
+        idle()
+        self.assertEqual(self.detect_labels(), ["(D1 190C)"])
+        # any later report of the object brings the same marker back, whatever its time
+        self.module.mavlink_packet(detection(time_boot_ms=400, lat=-35.3634, peak=185))
+        idle()
+        self.assertEqual(self.detect_labels(), ["D1 185C"])
+        self.module.mavlink_packet(detection(flags=2, time_boot_ms=400, lat=-35.3633, peak=190.2))
+        idle()
+        self.assertEqual(self.detect_labels(), ["(D1 190C)"])
+        # an update without a first report starts a track
+        self.module.mavlink_packet(detection(object_id=2, time_boot_ms=3000, lat=-35.37, peak=70))
+        idle()
+        self.assertEqual(self.detect_labels(), ["(D1 190C)", "D2 70C"])
+        # silence marks a track stale; the object's next update revives the same marker
+        clock.monotonic.return_value += 31
+        idle()
+        self.assertEqual(self.detect_labels(), ["(D1 190C)", "(D2 70C)"])
+        self.module.mavlink_packet(detection(object_id=2, time_boot_ms=60000, lat=-35.37, peak=71))
+        idle()
+        self.assertEqual(self.detect_labels(), ["(D1 190C)", "D2 71C"])
+        # turning it off and on again does not strand an object still being reported
+        self.module.cmd_camera(["detect", "off"])
+        self.module.mavlink_packet(detection(object_id=2, time_boot_ms=61000, peak=5))
+        clock.monotonic.return_value += 31
+        idle()
+        self.assertEqual(self.detect_labels(), ["(D1 190C)", "(D2 71C)"])
+        self.module.cmd_camera(["detect", "on"])
+        self.module.mavlink_packet(detection(object_id=2, time_boot_ms=62000, lat=-35.37, peak=72))
+        idle()
+        self.assertEqual(self.detect_labels(), ["(D1 190C)", "D2 72C"])
+        # other DATA96 users and unusable payloads add nothing
+        for bad in (detection(object_id=6, kind=71, length=52), detection(object_id=6, version=2),
+                    detection(object_id=6, lat=0, lon=0), detection(object_id=6, device=0, length=79)):
+            self.module.mavlink_packet(bad)
+        idle()
+        self.assertEqual(len(self.detect_icons()), 2)
+        # h_acc, when a camera supplies it, draws a circle, which goes when h_acc does
+        self.module.mavlink_packet(detection(object_id=7, flags=1, time_boot_ms=9000, h_acc=0.25))
+        idle()
+        circles = [o for k, o in self.state.map.objects.items() if k.startswith("CameraDetectArea_")]
+        self.assertEqual([c.radius for c in circles], [0.25])
+        self.module.mavlink_packet(detection(object_id=7, time_boot_ms=10000, h_acc=-1))
+        idle()
+        self.assertFalse([k for k in self.state.map.objects if k.startswith("CameraDetectArea_")])
+        # clearing starts afresh: an object still being reported shows again
+        self.module.cmd_camera(["detect", "clear"])
+        self.assertFalse(self.detect_icons())
+        self.module.mavlink_packet(detection(object_id=7, time_boot_ms=11000))
+        idle()
+        self.assertEqual(self.detect_labels(), ["D7 182C"])
+
+    @mock.patch("MAVProxy.modules.lib.mp_util.has_wxpython", True)
+    def test_detection_latest_report_updates_its_object(self):
+        self.state.map = FakeMap()
+        self.module.mavlink_packet(camera_information())
+        self.module.cmd_camera(["detect", "on"])
+        idle = self.module.detections.idle
+        send = self.module.mavlink_packet
+        send(detection(object_id=1, flags=1, time_boot_ms=1000, peak=100))
+        send(detection(object_id=1, flags=2, time_boot_ms=1000, peak=100))
+        idle()
+        self.assertEqual(self.detect_labels(), ["(D1 100C)"])
+        # reported again half an hour later, as on a second visit: the same marker moves
+        send(detection(object_id=1, time_boot_ms=1800000, lat=-35.37, peak=90))
+        idle()
+        self.assertEqual(self.detect_labels(), ["D1 90C"])
+        self.assertAlmostEqual(next(iter(self.detect_icons().values())).latlon[0], -35.37, places=6)
+        # A restarted camera reuses object ID 1.
+        send(detection(object_id=1, flags=1, time_boot_ms=500, lat=-35.38, peak=60, utc=1800000000000000))
+        idle()
+        self.assertEqual(self.detect_labels(), ["D1 60C"])
+        # a lost report for an object not heard of before still shows where it was
+        send(detection(object_id=9, flags=2, time_boot_ms=3000, lat=-35.39, peak=45))
+        idle()
+        self.assertEqual(self.detect_labels(), ["(D9 45C)", "D1 60C"])
+        self.module.cmd_camera(["detect", "clear"])
+        send(detection(object_id=1, flags=1, time_boot_ms=600, lat=-35.38, peak=60))
+        # an absurd accuracy does not draw an absurd circle
+        send(detection(object_id=8, flags=1, time_boot_ms=700, lat=-35.41, peak=61, h_acc=1e30))
+        idle()
+        circles = [o for k, o in self.state.map.objects.items() if k.startswith("CameraDetectArea_")]
+        self.assertEqual([c.radius for c in circles], [10000])
+        send(detection(object_id=8, flags=2, time_boot_ms=700, lat=-35.41, peak=61))
+        self.module.cmd_camera(["detect", "clear"])
+        send(detection(object_id=1, flags=1, time_boot_ms=800, lat=-35.38, peak=60))
+        # the temperature is only shown for a heat source
+        send(detection(object_id=6, flags=1, time_boot_ms=20000, objtype=2, peak=7))
+        idle()
+        self.assertEqual(self.detect_labels(), ["D1 60C", "D6"])
+
+    @mock.patch("MAVProxy.modules.lib.mp_util.has_wxpython", True)
+    def test_detection_circle_removed_from_every_map(self):
+        self.module.mavlink_packet(camera_information())
+        self.module.cmd_camera(["detect", "on"])
+        self.state.map = FakeMap()
+        self.module.mavlink_packet(detection(flags=1, h_acc=9.0))
+        self.module.detections.idle()
+        # a second map opens just as the uncertainty becomes unknown
+        second = FakeMap()
+        self.state.public_modules['map2'] = SimpleNamespace(map=second)
+        self.module.mavlink_packet(detection(time_boot_ms=2000))
+        self.module.detections.idle()
+        for display in (self.state.map, second):
+            self.assertFalse([k for k in display.objects if k.startswith("CameraDetectArea_")])
+
+    @mock.patch("MAVProxy.modules.lib.mp_util.has_wxpython", True)
+    def test_detection_updates_reach_every_map(self):
+        self.module.mavlink_packet(camera_information())
+        self.module.cmd_camera(["detect", "on"])
+        self.state.map = FakeMap()
+        self.module.mavlink_packet(detection(flags=1))
+        self.module.detections.idle()
+        # a second map opens in the same interval as an update: both show the new state
+        second = FakeMap()
+        self.state.public_modules['map2'] = SimpleNamespace(map=second)
+        self.module.mavlink_packet(detection(time_boot_ms=2000, peak=199))
+        self.module.detections.idle()
+        self.assertEqual(self.detect_labels(), ["D1 199C"])
+        self.assertEqual(self.detect_labels(second), ["D1 199C"])
+        # nothing is redrawn when nothing changed
+        with mock.patch.object(self.state.map, "add_object") as add:
+            self.module.detections.idle()
+            add.assert_not_called()
+
+    @mock.patch("MAVProxy.modules.lib.mp_util.has_wxpython", True)
+    def test_detections_and_hotspots_are_independent_and_camera_scoped(self):
+        self.state.map = FakeMap()
+        for system, component in ((1, 100), (1, 101), (42, 100)):
+            self.module.mavlink_packet(camera_information(system_id=system, component_id=component))
+            stream = stream_information(2, thermal=True)
+            stream._system_id, stream._component_id = system, component
+            self.module.mavlink_packet(stream)
+        self.module.cmd_camera(["for", "1:101", "detect", "on"])
+        self.assertEqual([self.module.cameras[k].detect_enabled for k in ((1, 100), (1, 101), (42, 100))],
+                         [False, True, False])
+        self.module.cmd_camera(["all", "detect", "on"])
+        self.module.cmd_camera(["all", "hotspot", "60"])
+        with mock.patch.object(self.module, "project_pixel", return_value=(-35., 149., 500.)):
+            for system, component in ((1, 100), (1, 101), (42, 100)):
+                # the same object ID from three cameras is three objects
+                self.module.mavlink_packet(detection(flags=1, system_id=system, component_id=component))
+                self.module.mavlink_packet(thermal_range(system_id=system, component_id=component))
+            self.module.detections.idle()
+            self.assertEqual((len(self.detect_icons()), len(self.hotspot_icons())), (3, 3))
+            self.module._sync_menus()
+            menu = next(m for m in self.module.menus if m.name == "Camera2")
+            clear = next(item for item in menu.items if item.name == "Clear Detections")
+            self.assertEqual(clear.returnkey, "# camera for 1:101 detect clear")
+            self.module.cmd_camera(clear.returnkey.split()[2:])
+            self.assertEqual((len(self.detect_icons()), len(self.hotspot_icons())), (2, 3))
+            self.assertTrue(self.module.cameras[(1, 101)].detect_enabled)
+            # clearing hotspots leaves detections, and the reverse
+            self.module.cmd_camera(["hotspot", "clear"])
+            self.assertEqual((len(self.detect_icons()), len(self.hotspot_icons())), (2, 0))
+            self.module.mavlink_packet(thermal_range(time_boot_ms=3000))
+            self.state.map.objects['unrelated'] = object()
+            self.module.cmd_camera(["detect", "clear"])
+            self.assertEqual((len(self.detect_icons()), len(self.hotspot_icons())), (0, 1))
+            self.assertEqual(self.module.cameras[(1, 100)].hotspot_threshold, 60)
+            # a cleared object can be reported again
+            self.module.mavlink_packet(detection(time_boot_ms=5000))
+            self.module.detections.idle()
+            self.assertEqual(len(self.detect_icons()), 1)
+        self.module.unload()
+        self.assertFalse(self.detect_icons())
+        self.assertFalse(self.hotspot_icons())
+        self.assertIn('unrelated', self.state.map.objects)
+
+    @mock.patch("MAVProxy.modules.lib.mp_util.has_wxpython", True)
+    def test_detections_appear_on_new_maps_and_respect_the_limit(self):
+        self.module.mavlink_packet(camera_information())
+        self.module.cmd_camera(["detect", "on"])
+        self.module.mavlink_packet(detection(flags=1))
+        self.module.detections.idle()  # no map yet
+        self.state.map = FakeMap()
+        second = FakeMap()
+        self.state.public_modules['map2'] = SimpleNamespace(map=second)
+        self.module.detections.idle()
+        self.assertEqual((len(self.detect_icons()), len(self.detect_icons(second))), (1, 1))
+        self.state.map = FakeMap()
+        self.module.detections.idle()
+        self.assertEqual(len(self.detect_icons()), 1)
+        self.module.detections.limit = 3
+        for object_id in range(2, 7):
+            self.module.mavlink_packet(detection(object_id=object_id, flags=1, time_boot_ms=1000 * object_id))
+        self.module.detections.idle()
+        self.assertEqual(self.detect_labels(), ["D4 182C", "D5 182C", "D6 182C"])
+        self.assertEqual(self.detect_labels(second), ["D4 182C", "D5 182C", "D6 182C"])
+        self.assertEqual(len(self.module.detections.open), 3)
 
     def test_thermal_telemetry_requested_without_open_graph(self):
         self.module.mavlink_packet(camera_information(
