@@ -587,6 +587,51 @@ Usage: map circle <radius> <colour>
         (seq, type) = id.split(":")
         self.module('fence').addpolygon_point(int(seq), int(extra))
 
+    def polyfence_set_action(self, id, extra):
+        '''called when a fence is right-clicked and a breach action (or one of
+        its fallbacks) is selected; extra is "INDEX:NAME"
+        '''
+        from MAVProxy.modules import mavproxy_fence
+        (seq, t) = id.split(":")
+        (index, name) = extra.split(":", 1)
+        self.module('fence').setaction_at(int(seq), int(index), mavproxy_fence.parse_fence_action(name))
+
+    def polyfence_clear_action(self, id):
+        '''called when a fence is right-clicked and clear breach action is
+        selected; removes the circle's or polygon's breach actions
+        '''
+        (seq, t) = id.split(":")
+        self.module('fence').clearaction(int(seq))
+
+    def polyfence_action_menu_items(self, actions):
+        '''returns popup menu items to set and clear the breach action of an
+        area whose breach actions are actions, and its fallbacks'''
+        from MAVProxy.modules import mavproxy_fence
+        names = [n for (v, n) in sorted(mavproxy_fence.MAV_FENCE_ACTION_NAMES.items())
+                 if v != mavproxy_fence.MAV_FENCE_ACTION_DEFAULT]
+        count = len(actions)
+        items = []
+        titles = ['Set Breach Action', 'Set Fallback Action', 'Set Second Fallback Action']
+        for index in range(min(count + 1, len(titles))):
+            submenu = [MPMenuItem(n, returnkey='popupPolyFenceSetAction:%u:%s' % (index, n)) for n in names]
+            if index > 0:
+                # ends the list here
+                submenu.append(MPMenuItem('None', returnkey='popupPolyFenceSetAction:%u:DEFAULT' % index))
+            items.append(MPMenuSubMenu(titles[index], submenu))
+        if count > 0:
+            items.append(MPMenuItem('Clear Breach Action', returnkey='popupPolyFenceClearAction'))
+        return items
+
+    def display_polyfence_action_label(self, start_seq, latlon, colour, actions):
+        '''labels the fence area starting at start_seq with its breach
+        actions, if it has any'''
+        if len(actions) == 0:
+            return
+        from MAVProxy.modules import mavproxy_fence
+        text = ">".join([mavproxy_fence.fence_action_name(a) for a in actions])
+        self.map.add_object(mp_slipmap.SlipLabel(
+            "%u:fenceaction" % start_seq, latlon, text, 'PolyFence', colour=colour))
+
     def polyfence_move_polygon_point(self, id, extra):
         '''called when a fence is right-clicked and move point is selected; start
         moving the polygon point
@@ -595,9 +640,11 @@ Usage: map circle <radius> <colour>
         self.moving_polygon_point = (int(seq), extra)
     # End: handling of PolyFence popup menu items
 
-    def display_polyfences_circles(self, circles, colour):
-        '''draws circles in the PolyFence layer with colour colour'''
+    def display_polyfences_circles(self, circles, colour, area_actions=None):
+        '''draws circles in the PolyFence layer with colour colour;
+        area_actions(seq) gives the breach actions of the circle at seq'''
         for circle in circles:
+            actions = area_actions(circle.seq) if area_actions is not None else []
             if circle.command == MAV_CMD_NAV_FENCE_HOME_CIRCLE_INCLUSION:
                 if not self.home_pos:
                     # drawn when HOME_POSITION arrives and the fence is redisplayed
@@ -614,6 +661,7 @@ Usage: map circle <radius> <colour>
                 MPMenuItem('Move Circle', returnkey='popupPolyFenceMoveCircle'),
                 MPMenuItem('Set Circle Radius w/click', returnkey='popupPolyFenceSetCircleRadius'),
             ]
+            items.extend(self.polyfence_action_menu_items(actions))
             popup = MPMenuSubMenu('Popup', items)
             slipcircle = mp_slipmap.SlipCircle(
                 str(circle.seq) + ":circle", # key
@@ -624,25 +672,28 @@ Usage: map circle <radius> <colour>
                 linewidth=2,
                 popup_menu=popup)
             self.map.add_object(slipcircle)
+            self.display_polyfence_action_label(circle.seq, (lat, lng), colour, actions)
 
     def display_polyfences_inclusion_circles(self):
         '''draws inclusion circles in the PolyFence layer with colour colour'''
-        inclusions = self.module('fence').inclusion_circles()
-        self.display_polyfences_circles(inclusions, (0, 255, 0))
+        fence = self.module('fence')
+        self.display_polyfences_circles(fence.inclusion_circles(), (0, 255, 0), fence.area_actions)
 
     def display_polyfences_home_inclusion_circles(self):
         '''draws around-inclusion circles in the PolyFence layer'''
-        inclusions = self.module('fence').home_inclusion_circles()
-        self.display_polyfences_circles(inclusions, (0, 255, 96))
+        fence = self.module('fence')
+        self.display_polyfences_circles(fence.home_inclusion_circles(), (0, 255, 96), fence.area_actions)
 
     def display_polyfences_exclusion_circles(self):
         '''draws exclusion circles in the PolyFence layer with colour colour'''
-        exclusions = self.module('fence').exclusion_circles()
-        self.display_polyfences_circles(exclusions, (255, 0, 0))
+        fence = self.module('fence')
+        self.display_polyfences_circles(fence.exclusion_circles(), (255, 0, 0), fence.area_actions)
 
-    def display_polyfences_polygons(self, polygons, colour):
-        '''draws polygons in the PolyFence layer with colour colour'''
+    def display_polyfences_polygons(self, polygons, colour, area_actions=None):
+        '''draws polygons in the PolyFence layer with colour colour;
+        area_actions(seq) gives the breach actions of the polygon starting at seq'''
         for polygon in polygons:
+            actions = area_actions(polygon[0].seq) if area_actions is not None else []
             points = []
             for point in polygon:
                 lat = point.x
@@ -658,6 +709,7 @@ Usage: map circle <radius> <colour>
                 items.append(MPMenuItem('Remove Polygon Point', returnkey='popupPolyFenceRemovePolygonPoint'))
             items.append(MPMenuItem('Move Polygon Point', returnkey='popupPolyFenceMovePolygonPoint'))
             items.append(MPMenuItem('Add Polygon Point', returnkey='popupPolyFenceAddPolygonPoint'))
+            items.extend(self.polyfence_action_menu_items(actions))
 
             popup = MPMenuSubMenu('Popup', items)
             poly = mp_slipmap.UnclosedSlipPolygon(
@@ -668,6 +720,7 @@ Usage: map circle <radius> <colour>
                 colour=colour,
                 popup_menu=popup)
             self.map.add_object(poly)
+            self.display_polyfence_action_label(polygon[0].seq, points[0], colour, actions)
 
     def display_polyfences_returnpoint(self):
         returnpoint = self.module('fence').returnpoint()
@@ -697,13 +750,13 @@ Usage: map circle <radius> <colour>
 
     def display_polyfences_inclusion_polygons(self):
         '''draws inclusion polygons in the PolyFence layer with colour colour'''
-        inclusions = self.module('fence').inclusion_polygons()
-        self.display_polyfences_polygons(inclusions, (0, 255, 0))
+        fence = self.module('fence')
+        self.display_polyfences_polygons(fence.inclusion_polygons(), (0, 255, 0), fence.area_actions)
 
     def display_polyfences_exclusion_polygons(self):
         '''draws exclusion polygons in the PolyFence layer with colour colour'''
-        exclusions = self.module('fence').exclusion_polygons()
-        self.display_polyfences_polygons(exclusions, (255, 0, 0))
+        fence = self.module('fence')
+        self.display_polyfences_polygons(fence.exclusion_polygons(), (255, 0, 0), fence.area_actions)
 
     def display_polyfences(self):
         '''draws PolyFence items in the PolyFence layer'''
@@ -873,6 +926,10 @@ Usage: map circle <radius> <colour>
             self.polyfence_add_polygon_point(obj.selected[0].objkey, obj.selected[0].extra_info)
         elif menuitem.returnkey == 'popupPolyFenceRemovePolygonPoint':
             self.polyfence_remove_polygon_point(obj.selected[0].objkey, obj.selected[0].extra_info)
+        elif menuitem.returnkey.startswith('popupPolyFenceSetAction:'):
+            self.polyfence_set_action(obj.selected[0].objkey, menuitem.returnkey.split(':', 1)[1])
+        elif menuitem.returnkey == 'popupPolyFenceClearAction':
+            self.polyfence_clear_action(obj.selected[0].objkey)
         elif menuitem.returnkey == 'showPosition':
             self.show_position()
         elif menuitem.returnkey == 'printGoogleMapsLink':
