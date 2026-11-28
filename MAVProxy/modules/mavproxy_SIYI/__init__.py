@@ -2626,7 +2626,7 @@ autoflag:
                     # we've just transition into landing
                     self.retract()
                 self.last_landed_state = m.landed_state
-        elif mtype == 'DATA96' and m.type == 71:
+        elif mtype == 'DATA96' and m.type == 71 and m.len == 52:
             self.handle_DATA96(m)
 
     def retract(self):
