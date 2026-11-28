@@ -301,6 +301,45 @@ its hotspot markers. Enabling detection requests thermal-range telemetry,
 including a probe for cameras that do not advertise the capability; the camera
 firmware must implement the message.
 
+## Camera detection markers
+
+A camera that detects objects itself, such as AP_CameraGimbal's thermal hotspot
+detector, reports each object with the position the camera worked out for it.
+`camera detect on` shows these for the selected camera, `camera detect off`
+stops adding or updating markers from reports, and `camera detect` shows the
+current setting. It is off by default. `camera for SYSID:COMPID detect on` and
+`camera all detect on` select other cameras. The setting belongs to the camera
+it was given to: if MAVProxy later selects a camera component in place of the
+autopilot's proxy, run the command again.
+
+Reports arrive in `DATA96` messages of type 68 from the camera's own component,
+with a payload that follows the `CAMERA_DETECTION` message. Each object is
+drawn as a red camera icon at the reported position on the `Thermal objects`
+layer, labelled with its object ID and, for a heat source, its peak
+temperature, for example `D3 182C`. The marker follows the object's updates,
+which the camera sends at most once a second. When the camera reports the
+object lost, the marker stays where it was with its label in brackets,
+`(D3 182C)`. A marker is also bracketed when nothing has been heard about its
+object for 30 seconds, for example through a telemetry dropout; the object's
+next update brings the same marker back. So does a later report of an object
+the camera had reported lost. The newest report to arrive always updates its
+object's marker; report times are not compared. A camera that restarts counts
+its object IDs from 1 again, so its new objects take over the markers with
+those IDs; `camera detect clear` starts afresh.
+
+The position is the camera's; MAVProxy does not project it again. A report
+with an unknown payload version, or without a usable position, is ignored, as
+are reports from a camera that has not been discovered yet.
+
+This is separate from `camera hotspot`, which marks the hottest point of each
+`CAMERA_THERMAL_RANGE` report with a flame using MAVProxy's own projection.
+Both can be on at once.
+
+`camera detect clear` removes all detection markers, and **Clear Detections**
+in a camera's menu removes that camera's. The 4,000 most recent markers are
+kept on all loaded maps and return when a map is reopened. Unloading the
+camera module removes them.
+
 ## Custom camera settings
 
 Choose **Camera → Custom Settings** in the console or map menu, or run

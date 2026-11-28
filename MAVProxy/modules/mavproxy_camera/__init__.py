@@ -14,6 +14,7 @@ from MAVProxy.modules.lib import mp_util
 from MAVProxy.modules.lib import camera_projection
 from MAVProxy.modules.mavproxy_camera.parameters import CameraParameters
 from MAVProxy.modules.mavproxy_camera.graphs import CameraGraphs, PRESETS
+from MAVProxy.modules.mavproxy_camera.detections import CameraDetections
 from MAVProxy.modules.mavproxy_camera.hotspots import CameraHotspots
 from MAVProxy.modules.mavproxy_camera.survey import SurveyCoverage
 from MAVProxy.modules.mavproxy_camera.roi import CameraROI, gimbal_capabilities
@@ -102,6 +103,7 @@ class CameraDevice:
         self.last_thermal_request = 0.0
         self.last_thermal_update = 0.0
         self.hotspot_threshold = 0.0
+        self.detect_enabled = False
         self.definition = None
         self.parameters = None
         self.control_overrides = {}
@@ -166,7 +168,7 @@ class CameraModule(mp_module.MPModule):
         ])
         camera_commands = (
             "<status|discover|info|custom|definition|params|param|streams|view|"
-            "projection|graph|hotspot|roi|coverage|photo|stopphotos|record|zoom|focus|"
+            "projection|graph|hotspot|detect|roi|coverage|photo|stopphotos|record|zoom|focus|"
             "mode|source|stream|mount|set>")
         self.add_command(
             "camera", self.cmd_camera, "MAVLink camera control",
@@ -175,6 +177,7 @@ class CameraModule(mp_module.MPModule):
              "roi <all|clear>",
              "projection <toggle>",
              "hotspot <clear>",
+             "detect <on|off|clear>",
              "for (CAMERAADDRESS)",
              "graph <%s|close>" % "|".join(p[0] for p in PRESETS),
              "set (CAMERASETTING)"])
@@ -194,6 +197,7 @@ class CameraModule(mp_module.MPModule):
         self.roi = CameraROI(self)
         self.coverage = SurveyCoverage(self)
         self.hotspots = CameraHotspots(self)
+        self.detections = CameraDetections(self)
         self.last_status_request = 0.0
         self.last_discovery_request = 0.0
         self.vehicle_messages = {}
@@ -218,6 +222,9 @@ class CameraModule(mp_module.MPModule):
             MPMenuItem("Custom Settings", returnkey=prefix + "custom"),
             MPMenuItem("Toggle Projection", returnkey=prefix + "projection toggle"),
             MPMenuItem("Clear Hotspots", returnkey=prefix + "hotspot clear"),
+            MPMenuItem("Show Detections", returnkey=prefix + "detect on"),
+            MPMenuItem("Hide New Detections", returnkey=prefix + "detect off"),
+            MPMenuItem("Clear Detections", returnkey=prefix + "detect clear"),
             MPMenuSubMenu("Graphs", items=[
                 MPMenuItem(title, returnkey=prefix + "graph " + graph_name)
                 for graph_name, title, _message_type, _fields in PRESETS
@@ -319,6 +326,7 @@ class CameraModule(mp_module.MPModule):
     def unload(self):
         self.roi.close()
         self.hotspots.clear()
+        self.detections.clear()
         self.remove_command("camera")
         self._clear_fov()
         for view in self.views.values():
@@ -350,6 +358,7 @@ class CameraModule(mp_module.MPModule):
   camera projection [toggle]           show/refresh or toggle this camera's projection
   camera graph [NAME|close]            list/open graphs or close camera graphs
   camera hotspot [CELSIUS|clear]       mark hotter points; 0 disables (default); clear flames
+  camera detect [on|off|clear]         mark objects the camera detects itself; off by default
   camera roi [all|clear]               point camera(s) at map click or stop tracking
   camera photo [INTERVAL [COUNT]]      capture one or a sequence of photos
   camera stopphotos                    stop an indefinite/interval capture
@@ -645,6 +654,8 @@ class CameraModule(mp_module.MPModule):
                 self.graphs.open(args[1:])
             elif command == "hotspot":
                 self.hotspots.command(args[1:])
+            elif command == "detect":
+                self.detections.command(args[1:])
             elif command == "roi":
                 self.roi.command(args[1:])
             elif command == "photo":
@@ -1554,6 +1565,10 @@ class CameraModule(mp_module.MPModule):
             camera = self._ensure_camera(system_id, component_id)
             camera.last_thermal_update = time.time()
             self.hotspots.packet(camera, message)
+        elif message_type == "DATA96":
+            camera = self.cameras.get((system_id, component_id))
+            if camera is not None:
+                self.detections.packet(camera, message)
         elif message_type == "CAMERA_CAPTURE_STATUS":
             camera = self._ensure_camera(system_id, component_id)
             camera.capture_status = message
@@ -1657,6 +1672,7 @@ class CameraModule(mp_module.MPModule):
         now = time.time()
         self.coverage.idle()
         self.hotspots.idle()
+        self.detections.idle()
         self.graphs.idle()
         self.roi.idle()
         self._sync_menus()
