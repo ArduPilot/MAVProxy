@@ -960,9 +960,11 @@ on'''
                 return "Global (INT)"
             elif enum_value == 10:
                 return "AGL"
-        ret = mavutil.mavlink.enums[enum_name][enum_value].name
-        ret = ret[len(enum_name)+1:]
-        return ret
+        entry = mavutil.mavlink.enums[enum_name].get(enum_value)
+        if entry is None:
+            # e.g. a command newer than the installed pymavlink
+            return str(enum_value)
+        return entry.name[len(enum_name)+1:]
 
     def csv_line(self, line):
         '''turn a list of values into a CSV line'''
