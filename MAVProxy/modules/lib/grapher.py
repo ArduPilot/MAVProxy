@@ -622,8 +622,8 @@ class MavGraph(object):
                                 alpha=0.6,
                                 verticalalignment='center')
                 else:
-                    new_lines = ax.plot_date(x[i], y[i], fmt=color, label=fields[i],
-                                             linestyle=linestyle, marker=marker, tz=None)
+                    new_lines = ax.plot(x[i], y[i], color=color, label=fields[i],
+                                        linestyle=linestyle, marker=marker)
             if new_lines:
                 lines_by_axis[axis_num].extend(new_lines)
 
