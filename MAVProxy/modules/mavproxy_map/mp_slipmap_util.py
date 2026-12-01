@@ -740,13 +740,15 @@ class SlipTrail:
 class SlipIcon(SlipThumbnail):
     '''a icon to display on the map'''
     def __init__(self, key, latlon, img, layer=1, rotation=0,
-                 follow=False, trail=None, popup_menu=None, label=None, colour=(255, 255, 255)):
+                 follow=False, trail=None, popup_menu=None, label=None, colour=(255, 255, 255),
+                 label_below=False):
         SlipThumbnail.__init__(self, key, latlon, layer, img, popup_menu=popup_menu)
         self.rotation = rotation
         self.follow = follow
         self.trail = trail
         self.label = label
         self.colour = colour # label colour
+        self.label_below = label_below # under the icon, not above it
 
     def img(self):
         '''return a cv image for the icon'''
@@ -782,7 +784,10 @@ class SlipIcon(SlipThumbnail):
         img[py:py + h, px:px + w] = cv2.add(img[py:py+h, px:px+w], icon[sy:sy+h, sx:sx+w])
 
         if self.label is not None:
-            cv2.putText(img, self.label, (px, py), font, 1.0, self.colour)
+            ly = py
+            if self.label_below:
+                ly += h + cv2.getTextSize(self.label, font, 1.0, 1)[0][1]
+            cv2.putText(img, self.label, (px, ly), font, 1.0, self.colour)
 
         # remember where we placed it for clicked()
         self.posx = px+w//2
