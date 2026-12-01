@@ -989,6 +989,46 @@ class CameraModuleTest(unittest.TestCase):
             self.assertEqual(project.call_count, 2)
 
     @mock.patch("MAVProxy.modules.lib.mp_util.has_wxpython", True)
+    def test_hotspot_uses_raw_thermal_stream_shape(self):
+        self.state.map = FakeMap()
+        self.module.mavlink_packet(camera_information())
+        self.module.mavlink_packet(stream_information(2, thermal=True))
+        raw = stream_information(3, thermal=True)
+        raw.type, raw.resolution_h, raw.resolution_v = 200, 640, 512
+        self.module.mavlink_packet(raw)
+        self.module.cmd_camera(["hotspot", "60"])
+        camera = self.module.cameras[(1, 100)]
+        with mock.patch.object(self.module, "project_pixel", return_value=(-35., 149., 500.)) as project:
+            self.module.mavlink_packet(thermal_range(max_point_x=.25, max_point_y=.75))
+            project.assert_called_once_with(camera, camera.streams[3], 160., 384., 640, 512)
+            # a raw stream that does not give a usable shape is not used
+            stamp = 1000
+
+            def report(**fields):
+                nonlocal stamp
+                stamp += 1000
+                project.reset_mock()
+                self.module.mavlink_packet(thermal_range(time_boot_ms=stamp, max_point_x=.25, max_point_y=.75, **fields))
+
+            for field, value in (("hfov", 0), ("hfov", math.nan), ("hfov", 180), ("resolution_v", 0)):
+                with self.subTest(field=field, value=value):
+                    bad = stream_information(3, thermal=True)
+                    bad.type, bad.resolution_h, bad.resolution_v = 200, 640, 512
+                    setattr(bad, field, value)
+                    self.module.mavlink_packet(bad)
+                    report()
+                    project.assert_called_once_with(camera, camera.streams[2], 320., 540., 1280, 720)
+            # nor is one of two raw streams, and a report of a raw stream uses its own
+            self.module.mavlink_packet(raw)
+            second = stream_information(4, thermal=True)
+            second.type, second.resolution_h, second.resolution_v = 200, 320, 256
+            self.module.mavlink_packet(second)
+            report()
+            project.assert_called_once_with(camera, camera.streams[2], 320., 540., 1280, 720)
+            report(stream_id=4)
+            project.assert_called_once_with(camera, camera.streams[4], 80., 192., 320, 256)
+
+    @mock.patch("MAVProxy.modules.lib.mp_util.has_wxpython", True)
     def test_hotspots_without_timestamps_and_changed_reports_are_retained(self):
         self.module.hotspots.radius = -1  # no grouping
         self.state.map = FakeMap()
@@ -1188,6 +1228,7 @@ class CameraModuleTest(unittest.TestCase):
             icon.assert_called_once_with("camera-small-red.png")
         marker = next(iter(self.detect_icons().values()))
         self.assertEqual(marker.label, "D1 182C")
+        self.assertTrue(marker.label_below)  # clear of a hotspot's label at the same place
         self.assertEqual(marker.layer, "Thermal objects")
         self.assertGreater(marker.layer, "Thermal hotspots")  # layers draw in name order
         self.assertAlmostEqual(marker.latlon[0], -35.3632610, places=6)

@@ -276,10 +276,12 @@ Use `camera for SYSID:COMPID hotspot 60` to set another camera's threshold, or
 `camera all hotspot 60` to enable all discovered cameras.
 
 The hottest point is projected using its report's stream ID, normalized image
-coordinates, and the same live vehicle/gimbal pose, stream FOV and terrain
-model as a video click. No video viewer needs to be open. Missing coordinates,
-stream geometry or ground intersections, or a vehicle position or attitude
-more than five seconds old, produce no marker. Reports for
+coordinates, and the same live vehicle/gimbal pose and terrain model as a video
+click. The coordinates are fractions of the sensor, so when the camera has one
+raw thermal stream its size and FOV are used in place of the reported stream's,
+which may be scaled to another shape. No video viewer needs to be open. Missing
+coordinates, stream geometry or ground intersections, or a vehicle position or
+attitude more than five seconds old, produce no marker. Reports for
 non-MAVLink cameras attached to autopilots (`camera_device_id` other than zero)
 are ignored because their stream/mount mapping is not available.
 

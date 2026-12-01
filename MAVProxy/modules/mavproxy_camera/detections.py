@@ -14,6 +14,7 @@ from MAVProxy.modules.lib import mp_util
 
 # drawn after (above) the 'Thermal hotspots' layer: layers draw in name order
 LAYER = 'Thermal objects'
+LABEL_COLOUR = (255, 160, 160)
 ICON = 'camera-small-red.png'
 
 DATA96_TYPE = 68
@@ -174,9 +175,11 @@ class CameraDetections:
                         area, LAYER, track.latlon, min(track.h_acc, MAX_CIRCLE_M), (255, 0, 0), 1))
                 elif (id(display), name) in self.circles:
                     display.remove_object(area)
+                # below the icon, clear of a hotspot's label at the same place
                 display.add_object(mp_slipmap.SlipIcon(
                     name, track.latlon, self.icon, layer=LAYER,
-                    rotation=0, follow=False, label=track.label()))
+                    rotation=0, follow=False, label=track.label(),
+                    colour=LABEL_COLOUR, label_below=True))
             for display in displays:
                 if has_accuracy:
                     self.circles.add((id(display), name))

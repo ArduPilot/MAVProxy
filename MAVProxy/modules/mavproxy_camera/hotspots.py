@@ -7,6 +7,7 @@ import time
 from collections import OrderedDict, deque
 
 from MAVProxy.modules.lib import mp_util
+from MAVProxy.modules.mavproxy_camera.thermal_stream import is_raw_thermal
 
 # drawn after (above) the 'Survey coverage' layer: layers draw in name order
 LAYER = 'Thermal hotspots'
@@ -116,6 +117,14 @@ class CameraHotspots:
             stream = camera.streams.get(message.stream_id)
             if stream is None or getattr(stream, 'camera_device_id', 0) != 0:
                 return
+            # The point is a fraction of the sensor. The raw stream has the sensor's
+            # shape; the encoded stream may be scaled to another. With more than
+            # one raw stream there is no telling which sensor the report is of.
+            raw = [s for s in camera.streams.values() if is_raw_thermal(s) and
+                   getattr(s, 'camera_device_id', 0) == 0]
+            if (not is_raw_thermal(stream) and len(raw) == 1 and 0 < raw[0].hfov < 180 and
+                    min(raw[0].resolution_h, raw[0].resolution_v) > 0):
+                stream = raw[0]
             width, height = stream.resolution_h, stream.resolution_v
             if not all(math.isfinite(v) and v > 0 for v in (width, height)):
                 return
