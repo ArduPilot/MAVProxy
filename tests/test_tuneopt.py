@@ -49,12 +49,14 @@ def test_tune_low_and_high_of_older_copters():
 
 
 def test_older_copters_get_their_options():
-    '''Copter 3.6 and earlier number LoiterSpeed 42 and scale RCFeel and
-    MotorYawHeadroom differently in TUNE_LOW and TUNE_HIGH'''
+    '''Copter 3.6 and earlier have RangeFinderGain, no LoiterSpeed, and
+    scale RCFeel and MotorYawHeadroom differently in TUNE_LOW and TUNE_HIGH'''
     (module, sets) = make_module({'TUNE': 0, 'TUNE_LOW': 0, 'TUNE_HIGH': 0})
-    run(module, ['set', 'LoiterSpeed', '0.1', '0.3'])
-    assert sets == [('TUNE', '42'), ('TUNE_LOW', 100.0), ('TUNE_HIGH', 300.0)]
+    run(module, ['set', 'RangeFinderGain', '0.1', '0.3'])
+    assert sets == [('TUNE', '41'), ('TUNE_LOW', 100.0), ('TUNE_HIGH', 300.0)]
     sets.clear()
+    assert run(module, ['set', 'LoiterSpeed', '1', '5']).strip() == 'Invalid Tune option: LoiterSpeed'
+    assert sets == []
     assert run(module, ['set', 'MotorYawHeadroom', '10', '20']).strip() == 'Invalid Tune option: MotorYawHeadroom'
     assert sets == []
 
@@ -80,3 +82,11 @@ def test_options_are_distinct():
     for options in [mavproxy_tuneopt.tune_options, mavproxy_tuneopt.legacy_tune_options]:
         values = list(options.values())
         assert len(values) == len(set(values))
+
+
+def test_hint_without_a_tuning_channel():
+    '''Copter 4.6 and later tune only from a channel with RCn_OPTION 219'''
+    (module, _) = make_module({'TUNE': 0, 'TUNE_MIN': 0.0, 'TUNE_MAX': 0.0, 'RC6_OPTION': 0})
+    assert 'RCn_OPTION=219' in run(module, ['set', 'RateRollkP', '0.1', '0.3'])
+    (module, _) = make_module({'TUNE': 0, 'TUNE_MIN': 0.0, 'TUNE_MAX': 0.0, 'RC6_OPTION': 219})
+    assert run(module, ['set', 'RateRollkP', '0.1', '0.3']) == ''

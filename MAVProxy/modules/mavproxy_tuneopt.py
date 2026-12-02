@@ -6,7 +6,7 @@ import time, os
 from MAVProxy.modules.lib import mp_module
 
 # the TUNE options Copter's tuning code handles: WPSpeed and HeliExtGyro
-# up to 4.7, PSCAngleMax and LoiterSpeed from 4.7, WPSpeedMS after 4.7
+# up to 4.7, PSCAngleMax from 4.4, LoiterSpeed from 4.7, WPSpeedMS after 4.7
 tune_options = {
     'None':             '0',
     'StabRollPitchkP':  '1',
@@ -52,9 +52,8 @@ tune_options = {
 # TUNE_LOW and TUNE_HIGH: some of the newer options scale differently there
 legacy_tune_options = {
     name: value for (name, value) in dict(
-        tune_options, LoiterSpeed='42', OFLoiterkP='17', OFLoiterkI='18', OFLoiterkD='19',
-        RangeFinderGain='41').items()
-    if name not in ['WPSpeedMS', 'RCFeel', 'MotorYawHeadroom', 'RateYawFilter', 'SysIDMagnitude', 'PSCAngleMax']
+        tune_options, RangeFinderGain='41').items()
+    if name not in ['LoiterSpeed', 'WPSpeedMS', 'RCFeel', 'MotorYawHeadroom', 'RateYawFilter', 'SysIDMagnitude', 'PSCAngleMax']
 }
 
 class TuneoptModule(mp_module.MPModule):
@@ -88,6 +87,13 @@ class TuneoptModule(mp_module.MPModule):
             print("TUNE is currently set to %s, range unknown" % option)
             return
         print("TUNE is currently set to %s LOW=%f HIGH=%f" % (option, low/scale, high/scale))
+
+    def tune_channel_hint(self):
+        '''Copter 4.6 and later only tune from an RC channel with RCn_OPTION
+        219 (TRANSMITTER_TUNING) instead of channel 6'''
+        rc_options = [self.get_mav_param('RC%u_OPTION' % chan) for chan in range(1, 17)]
+        if any(o is not None for o in rc_options) and 219 not in rc_options:
+            print("Note: Copter 4.6 and later need RCn_OPTION=219 on the tuning knob's channel")
 
     def tune_option_validate(self, option, options):
         for k in options:
@@ -125,6 +131,7 @@ class TuneoptModule(mp_module.MPModule):
             self.param_set('TUNE', options[option])
             self.param_set(low_name, low * scale)
             self.param_set(high_name, high * scale)
+            self.tune_channel_hint()
         elif args[0].lower() == 'show':
             self.tune_show()
         elif args[0].lower() == 'list':
