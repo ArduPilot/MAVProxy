@@ -1,0 +1,78 @@
+name: Run pytest (Linux, Windows, pymavlink master)
+
+on: [push, pull_request, workflow_dispatch]
+
+concurrency:
+  group: ci-${{github.workflow}}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tests-linux:
+    runs-on: ${{ matrix.os }}
+    # these tests are about processes which fail to exit, so do not let
+    # one hang the job until the platform's own six hour limit
+    timeout-minutes: 30
+    # the SEI video tests need ffmpeg>=5 (Ubuntu 24.04+) for the escaped
+    # h264_metadata bitstream filter; they skip on 22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ['ubuntu-22.04', 'ubuntu-24.04', 'ubuntu-26.04']
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install test dependencies
+        run: |
+          sudo apt-get update
+          # Need to install wxpython here, as the pip install builds from source and is way too slow
+          # pygame has a lot of apt dependencies, so we install it via apt rather than pip
+          sudo apt-get install -y python3-venv python3-wxgtk4.0 xvfb ffmpeg python3-pygame
+          python3 -m venv --system-site-packages test-venv
+          test-venv/bin/pip install pytest
+          test-venv/bin/pip install .[recommended]
+      - name: Run regression tests with latest released pymavlink
+        env:
+          # Needed to avoid wxpython errors when using older wxpython versions
+          MPLBACKEND: Agg
+        run: xvfb-run -a test-venv/bin/python -m pytest -q -rfsE tests/
+
+  tests-windows:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install test dependencies
+        run: |
+          python -m venv test-venv
+          test-venv\Scripts\pip install pytest wxpython
+          test-venv\Scripts\pip install .[recommended]
+      - name: Run regression tests with latest released pymavlink
+        run: test-venv\Scripts\python -m pytest -q -rfsE tests/
+
+  tests-pymavlink-master:
+    # the job above pins the released pymavlink; this one is what
+    # developers run, and is the first to see a dialect change. Only needs to run once
+    # as we're only checking if any pymavlink changes break MAVProxy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install test dependencies
+        run: |
+          sudo apt-get update
+          # Need to install wxpython here, as the pip install builds from source and is way too slow
+          # pygame has a lot of apt dependencies, so we install it via apt rather than pip
+          sudo apt-get install -y python3-venv python3-wxgtk4.0 xvfb ffmpeg python3-pygame
+          python3 -m venv --system-site-packages test-venv
+          test-venv/bin/pip install pytest
+      - name: Install pymavlink from the mavlink repository
+        run: |
+          git clone --depth 1 --recurse-submodules --shallow-submodules https://github.com/ArduPilot/mavlink.git "$RUNNER_TEMP/mavlink"
+          cd "$RUNNER_TEMP/mavlink/pymavlink"
+          MDEF="$RUNNER_TEMP/mavlink/message_definitions" "$GITHUB_WORKSPACE/test-venv/bin/pip" install .
+      - name: Install MAVProxy
+        run: test-venv/bin/pip install .[recommended]
+      - name: Run regression tests with pymavlink master
+        env:
+          # Needed to avoid wxpython errors when using older wxpython versions
+          MPLBACKEND: Agg
+        run: xvfb-run -a test-venv/bin/python -m pytest -q -rfsE tests/
