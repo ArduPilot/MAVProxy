@@ -55,6 +55,9 @@ requirements=['pymavlink>=2.4.38',
 #
 # The one gap markers cannot express is the C library, so musl (Alpine) still
 # matches without having vtk wheels. Use the extra there instead.
+#
+# Note we're also including scipy here, even though it's not required by map3d
+# as scipy>=1.13.0 uses numpy2. Otherwise we potentially pull in an incompatible scipy version.
 MAP3D_MARKER = ('platform_python_implementation == "CPython"'
                 ' and python_version >= "3.9" and python_version < "3.15"'
                 ' and (sys_platform == "linux" or sys_platform == "darwin"'
@@ -64,7 +67,7 @@ MAP3D_MARKER = ('platform_python_implementation == "CPython"'
                 ' or platform_machine == "aarch64"'
                 ' or platform_machine == "arm64")')
 map3d_requirements = ['vtk', 'quantized-mesh-tile',
-                      'opencv-python>=4.10', 'matplotlib>=3.9']
+                      'opencv-python>=4.10', 'matplotlib>=3.9', 'scipy>=1.13.0']
 requirements.extend(['%s; %s' % (r, MAP3D_MARKER) for r in map3d_requirements])
 
 if platform.system() == "Darwin":
