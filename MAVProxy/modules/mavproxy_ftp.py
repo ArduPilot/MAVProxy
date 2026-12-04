@@ -554,7 +554,7 @@ class FTPWorker(mp_module.MPModule):
         if self.reached_eof and len(self.read_gaps) == 0:
             ofs = self.fh.tell()
             dt = time.time() - self.op_start
-            rate = (ofs / dt) / 1024.0
+            rate = (ofs / dt) / 1024.0 if dt > 0 else 0
             if self.callback is not None:
                 self.fh.seek(0)
                 self.callback(self.fh)
