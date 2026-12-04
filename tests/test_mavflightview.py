@@ -93,7 +93,10 @@ def view(tmp_path, messages, types=None, mission=None):
     options.types = types
     options.mission = mission
     mlog = mavutil.mavlink_connection(path)
-    return (tool.mavflightview_mav(mlog, options), options)
+    try:
+        return (tool.mavflightview_mav(mlog, options), options)
+    finally:
+        mlog.close()
 
 
 class Message(object):

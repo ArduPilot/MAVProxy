@@ -423,7 +423,7 @@ class TestConcurrentFTP(unittest.TestCase):
         self.assertIs(self.ftp.workers[0], worker)
 
         self.ftp.ftp_settings.retry_time = 0
-        worker.last_op_time -= worker.retry_timeout()
+        worker.last_op_time = 0
         sent_before = len(self.mpstate._master.mav.sent)
         self.ftp.idle_task()
         self.assertEqual(len(self.mpstate._master.mav.sent), sent_before + 1)

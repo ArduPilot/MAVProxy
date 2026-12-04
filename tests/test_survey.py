@@ -156,6 +156,7 @@ def test_event_thread_hands_preview_to_idle_and_child_exit_cleans_up():
     editor.idle_task()
     assert display.add_object.call_args.args[0].points == tuple(points)
     editor.child.is_alive.return_value = False
+    editor.last_unload_check_time = 0
     editor.idle_task()
     display.remove_object.assert_called_once_with(editor.survey_preview.key)
     assert editor.needs_unloading
