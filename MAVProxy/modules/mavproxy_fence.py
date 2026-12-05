@@ -25,6 +25,51 @@ DEFAULT_CIRCLE_SIZE = 500
 MAV_CMD_NAV_FENCE_HOME_CIRCLE_INCLUSION = getattr(
     mavutil.mavlink, "MAV_CMD_NAV_FENCE_HOME_CIRCLE_INCLUSION", 5005)
 
+# likewise MAV_CMD_NAV_SET_FENCE_ACTION and the MAV_FENCE_ACTION enumeration
+# (development.xml), which give a fence area its breach actions:
+MAV_CMD_NAV_SET_FENCE_ACTION = getattr(
+    mavutil.mavlink, "MAV_CMD_NAV_SET_FENCE_ACTION", 5006)
+MAV_FENCE_ACTION_NAMES = {
+    0: "DEFAULT",
+    1: "REPORT",
+    2: "HOLD",
+    3: "GOTO_RETURN_POINT",
+    4: "SMART_RTL",
+    5: "RTL",
+    6: "LAND",
+    7: "DESCEND",
+    8: "TERMINATE",
+    9: "CONTINGENCY",
+}
+if "MAV_FENCE_ACTION" in mavutil.mavlink.enums:
+    MAV_FENCE_ACTION_NAMES = {
+        value: entry.name[len("MAV_FENCE_ACTION_"):]
+        for (value, entry) in mavutil.mavlink.enums["MAV_FENCE_ACTION"].items()
+        if entry.name.startswith("MAV_FENCE_ACTION_") and not entry.name.endswith("_ENUM_END")
+    }
+MAV_FENCE_ACTION_DEFAULT = 0
+# number of actions MAV_CMD_NAV_SET_FENCE_ACTION carries (params 1-3)
+NUM_FENCE_ACTIONS = 3
+
+
+def fence_action_name(value):
+    '''returns the name of a MAV_FENCE_ACTION value'''
+    return MAV_FENCE_ACTION_NAMES.get(int(value), str(int(value)))
+
+
+def parse_fence_action(text):
+    '''returns the MAV_FENCE_ACTION value named (or numbered) by text, or None'''
+    name = text.upper()
+    if name.startswith("MAV_FENCE_ACTION_"):
+        name = name[len("MAV_FENCE_ACTION_"):]
+    for (value, n) in MAV_FENCE_ACTION_NAMES.items():
+        if n == name:
+            return value
+    try:
+        return int(text)
+    except ValueError:
+        return None
+
 
 class FenceModule(mission_item_protocol.MissionItemProtocolModule):
     '''uses common MISSION_ITEM protocol base class to provide fence
@@ -251,7 +296,11 @@ class FenceModule(mission_item_protocol.MissionItemProtocolModule):
         if not self.check_have_list():
             return
         for i in range(self.wploader.count()):
-            function(i, self.wploader.item(i))
+            item = self.wploader.item(i)
+            if item.command in (MAV_CMD_NAV_SET_FENCE_ACTION, MAV_CMD_NAV_FENCE_HOME_CIRCLE_INCLUSION):
+                # no position of its own
+                continue
+            function(i, item)
 
     def fence_draw_callback(self, points):
         '''callback from drawing a fence'''
@@ -486,6 +535,186 @@ class FenceModule(mission_item_protocol.MissionItemProtocolModule):
             self.append(m)
         self.send_all_items()
 
+    def area_start_seq(self, seq):
+        '''returns the sequence number of the item starting the circle or
+        polygon which includes item seq, or None'''
+        if seq < 0 or seq >= self.wploader.count():
+            return None
+        item = self.wploader.item(seq)
+        if item is None:
+            return None
+        if self.is_circle_item(item):
+            return seq
+        if self.is_polygon_item(item):
+            for polygon in self.polygons_of_type(item.command):
+                if polygon[0].seq <= seq <= polygon[-1].seq:
+                    return polygon[0].seq
+        return None
+
+    def action_item_for(self, start_seq):
+        '''returns the MAV_CMD_NAV_SET_FENCE_ACTION item giving the breach
+        actions of the area starting at start_seq, or None'''
+        if start_seq < 1:
+            return None
+        item = self.wploader.item(start_seq-1)
+        if item is None or item.command != MAV_CMD_NAV_SET_FENCE_ACTION:
+            return None
+        return item
+
+    def area_actions(self, start_seq):
+        '''returns the list of breach actions of the area starting at
+        start_seq; empty if it has none of its own'''
+        item = self.action_item_for(start_seq)
+        if item is None:
+            return []
+        ret = []
+        for p in item.param1, item.param2, item.param3:
+            if p != p or int(p) == MAV_FENCE_ACTION_DEFAULT:  # NaN or DEFAULT ends the list
+                break
+            ret.append(int(p))
+        return ret
+
+    def area_actions_string(self, start_seq):
+        '''returns the breach actions of an area as text, e.g. "RTL>LAND"'''
+        return ">".join([fence_action_name(a) for a in self.area_actions(start_seq)])
+
+    def cmd_setaction(self, args):
+        '''give a circle or polygon its breach actions'''
+        if len(args) < 2 or len(args) > 1 + NUM_FENCE_ACTIONS:
+            print("Usage: fence setaction SEQ ACTION [FALLBACK [FALLBACK]]")
+            print("ACTION is one of: %s" % " ".join(sorted(MAV_FENCE_ACTION_NAMES.values())))
+            return
+        self.setaction(int(args[0]), args[1:])
+
+    def setaction(self, seq, action_args):
+        '''give the circle or polygon including item seq its breach actions'''
+        actions = []
+        for a in action_args:
+            value = parse_fence_action(a)
+            if value is None:
+                print("Unknown fence action (%s)" % a)
+                return
+            actions.append(value)
+        if MAV_FENCE_ACTION_DEFAULT in actions:
+            # DEFAULT ends the list, so only DEFAULT may follow it
+            first = actions.index(MAV_FENCE_ACTION_DEFAULT)
+            if any(a != MAV_FENCE_ACTION_DEFAULT for a in actions[first:]):
+                print("DEFAULT ends the list of fence actions; no action may follow it")
+                return
+        while len(actions) < NUM_FENCE_ACTIONS:
+            actions.append(MAV_FENCE_ACTION_DEFAULT)
+        if not self.check_have_list():
+            return
+        start_seq = self.area_start_seq(seq)
+        if start_seq is None:
+            print("Item %u is not part of a circle or polygon" % seq)
+            return
+        item = self.action_item_for(start_seq)
+        if item is not None:
+            (item.param1, item.param2, item.param3) = actions
+            item.frame = mavutil.mavlink.MAV_FRAME_GLOBAL
+            self.wploader.last_change = time.time()
+        else:
+            m = mavutil.mavlink.MAVLink_mission_item_int_message(
+                self.target_system,
+                self.target_component,
+                0,    # seq
+                mavutil.mavlink.MAV_FRAME_GLOBAL,    # frame
+                MAV_CMD_NAV_SET_FENCE_ACTION,    # command
+                0,    # current
+                0,    # autocontinue
+                actions[0],  # param1,
+                actions[1],  # param2,
+                actions[2],  # param3
+                0.0,  # param4
+                0,    # x
+                0,    # y
+                0,    # z
+                self.mav_mission_type(),
+            )
+            self.wploader.insert(start_seq, m)
+            self.wploader.expected_count += 1
+        self.send_all_items()
+
+    def cmd_clearaction(self, args):
+        '''remove the breach actions of a circle or polygon'''
+        if len(args) != 1:
+            print("Usage: fence clearaction SEQ")
+            return
+        self.clearaction(int(args[0]))
+
+    def setaction_at(self, seq, index, action):
+        '''sets breach action number index (0 is the action, 1 and 2 its
+        fallbacks) of the circle or polygon including item seq.
+        MAV_FENCE_ACTION_DEFAULT ends the list there'''
+        start_seq = self.area_start_seq(seq)
+        if start_seq is None:
+            print("Item %u is not part of a circle or polygon" % seq)
+            return
+        actions = self.area_actions(start_seq)
+        if index > len(actions):
+            print("Set the %s first" % ["breach action", "fallback action"][len(actions)])
+            return
+        if action == MAV_FENCE_ACTION_DEFAULT:
+            actions = actions[:index]
+        else:
+            actions = actions[:index] + [action] + actions[index+1:]
+        if len(actions) == 0:
+            self.clearaction(seq)
+            return
+        self.setaction(seq, [str(a) for a in actions])
+
+    def clearaction(self, seq):
+        '''remove the breach actions of the circle or polygon including item seq'''
+        if not self.check_have_list():
+            return
+        start_seq = self.area_start_seq(seq)
+        if start_seq is None:
+            print("Item %u is not part of a circle or polygon" % seq)
+            return
+        item = self.action_item_for(start_seq)
+        if item is None:
+            print("Item %u has no breach actions" % seq)
+            return
+        self.wploader.remove(item)
+        self.wploader.expected_count -= 1
+        self.send_all_items()
+
+    def cmd_actions(self, args):
+        '''list the circles and polygons with their breach actions'''
+        if not self.check_have_list():
+            return
+        polygon_starts = set()
+        for t in (mavutil.mavlink.MAV_CMD_NAV_FENCE_POLYGON_VERTEX_INCLUSION,
+                  mavutil.mavlink.MAV_CMD_NAV_FENCE_POLYGON_VERTEX_EXCLUSION):
+            for polygon in self.polygons_of_type(t):
+                polygon_starts.add(polygon[0].seq)
+        names = {
+            mavutil.mavlink.MAV_CMD_NAV_FENCE_CIRCLE_INCLUSION: "inclusion circle",
+            mavutil.mavlink.MAV_CMD_NAV_FENCE_CIRCLE_EXCLUSION: "exclusion circle",
+            MAV_CMD_NAV_FENCE_HOME_CIRCLE_INCLUSION: "home inclusion circle",
+            mavutil.mavlink.MAV_CMD_NAV_FENCE_POLYGON_VERTEX_INCLUSION: "inclusion polygon",
+            mavutil.mavlink.MAV_CMD_NAV_FENCE_POLYGON_VERTEX_EXCLUSION: "exclusion polygon",
+        }
+        for i in range(self.wploader.count()):
+            item = self.wploader.item(i)
+            if not (self.is_circle_item(item) or i in polygon_starts):
+                continue
+            actions = self.area_actions_string(i)
+            if actions == "":
+                actions = "(FENCE_ACTION)"
+            print("%u %s: %s" % (i, names[item.command], actions))
+
+    def remove_area_items(self, items):
+        '''remove the items of a circle or polygon, and its breach actions'''
+        action_item = self.action_item_for(items[0].seq)
+        if action_item is not None:
+            items = [action_item] + items
+        self.wploader.remove(items)
+        self.wploader.expected_count -= len(items)
+        self.wploader.last_change = time.time()
+        self.send_all_items()
+
     def cmd_remove(self, args):
         '''deny remove on fence - requires renumbering etc etc'''
         print("remove is not currently supported for fence.  Try removepolygon_point or removecircle")
@@ -536,10 +765,7 @@ class FenceModule(mission_item_protocol.MissionItemProtocolModule):
         if not self.is_circle_item(item):
             print("Item %u is not a circle" % seq)
             return
-        self.wploader.remove(item)
-        self.wploader.expected_count -= 1
-        self.wploader.last_change = time.time()
-        self.send_all_items()
+        self.remove_area_items([item])
 
     def movecircle(self, seq):
         '''moves circle at polygon_start_seqence to map click point
@@ -767,10 +993,7 @@ class FenceModule(mission_item_protocol.MissionItemProtocolModule):
                 return
             items_to_remove.append(item)
 
-        self.wploader.remove(items_to_remove)
-        self.wploader.expected_count -= len(items_to_remove)
-        self.wploader.last_change = time.time()
-        self.send_all_items()
+        self.remove_area_items(items_to_remove)
 
     def cmd_movepolypoint(self, args):
         '''moves item at offset item_offset in polygon starting at
@@ -844,6 +1067,9 @@ class FenceModule(mission_item_protocol.MissionItemProtocolModule):
             'disable': self.cmd_disable,
             'draw': self.cmd_draw,
             'removepolygon': (self.cmd_removepolygon, ["POLY_FIRSTPOINT"]),
+            'setaction': (self.cmd_setaction, ["SEQ", "ACTION", "(FALLBACK)", "(FALLBACK)"]),
+            'clearaction': (self.cmd_clearaction, ["SEQ"]),
+            'actions': self.cmd_actions,
         })
         return ret
 
