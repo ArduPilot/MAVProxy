@@ -636,7 +636,7 @@ class LinkModule(mp_module.MPModule):
                 math.fabs(altitude_converted - self.last_altitude_announce) >=
                 int(self.settings.altreadout)):
             self.last_altitude_announce = altitude_converted
-            rounded_alt = int(self.settings.altreadout) * ((self.settings.altreadout/2 + int(altitude_converted)) / int(self.settings.altreadout))  # noqa
+            rounded_alt = int(self.settings.altreadout) * ((self.settings.altreadout//2 + int(altitude_converted)) // int(self.settings.altreadout))  # noqa
             self.say("height %u" % rounded_alt, priority='notification')
 
     def emit_accumulated_statustext(self, key, id, pending):
