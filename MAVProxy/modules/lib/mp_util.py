@@ -639,10 +639,14 @@ class object_container:
 
 def degrees_to_dms(degrees):
     '''return a degrees:minutes:seconds string'''
-    deg = int(degrees)
-    min = int((degrees - deg)*60)
-    sec = ((degrees - deg) - (min/60.0))*60*60
-    return u'%d\u00b0%02u\'%05.2f"' % (deg, abs(min), abs(sec))
+    # split the magnitude after rounding it to the hundredths of a second
+    # shown, so that the sign is kept for angles above -1 degree and the
+    # rounding carries into the minutes instead of showing 60.00 seconds
+    hundredths = int(round(abs(degrees) * 360000))
+    sign = '-' if degrees < 0 and hundredths > 0 else ''
+    deg, hundredths = divmod(hundredths, 360000)
+    minutes, hundredths = divmod(hundredths, 6000)
+    return u'%s%d\u00b0%02u\'%05.2f"' % (sign, deg, minutes, hundredths / 100.0)
 
 
 class UTMGrid:
