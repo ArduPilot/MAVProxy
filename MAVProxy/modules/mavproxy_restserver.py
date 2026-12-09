@@ -11,28 +11,29 @@ import json
 import socket
 from threading import Thread
 
-from flask import Flask
+from flask import Flask, Response
 from werkzeug.serving import make_server
 from MAVProxy.modules.lib import mp_module
 
+
+def mavlink_to_dict(msg):
+    '''Translate a MAVLink message into a dictionary of string field values'''
+    return {fieldname: str(getattr(msg, fieldname)) for fieldname in msg._fieldnames}
+
+
 def mavlink_to_json(msg):
     '''Translate mavlink python messages in json string'''
-    ret = '\"%s\": {' % msg._type
-    for fieldname in msg._fieldnames:
-        data = getattr(msg, fieldname)
-        ret += '\"%s\" : \"%s\", ' % (fieldname, data)
-    ret = ret[0:-2] + '}'
-    return ret
+    return '%s: %s' % (json.dumps(msg._type), json.dumps(mavlink_to_dict(msg)))
+
+
+def mpstatus_to_dict(status):
+    '''Translate MPStatus messages into a dictionary'''
+    return {msg._type: mavlink_to_dict(msg) for msg in list(status.msgs.copy().values())}
+
 
 def mpstatus_to_json(status):
     '''Translate MPStatus in json string'''
-    msg_keys = list(status.msgs.keys())
-    data = '{'
-    for key in msg_keys[:-1]:
-        data += mavlink_to_json(status.msgs[key]) + ','
-    data += mavlink_to_json(status.msgs[msg_keys[-1]])
-    data += '}'
-    return data
+    return json.dumps(mpstatus_to_dict(status))
 
 class RestServer():
     '''Rest Server'''
@@ -93,28 +94,35 @@ class RestServer():
     def request(self, arg=None):
         '''Deal with requests'''
         if not self.status:
-            return '{"result": "No message"}'
+            return Response(json.dumps({'result': 'No message'}), mimetype='application/json')
 
         try:
-            status_dict = json.loads(mpstatus_to_json(self.status))
+            status_dict = mpstatus_to_dict(self.status)
         except Exception as e:
             print(e)
-            return
+            return Response(
+                json.dumps({'error': 'Internal server error'}),
+                status=500,
+                mimetype='application/json',
+            )
 
         # If no key, send the entire json
         if not arg:
-            return json.dumps(status_dict)
+            return Response(json.dumps(status_dict), mimetype='application/json')
 
         # Get item from path
         new_dict = status_dict
         args = arg.split('/')
         for key in args:
-            if key in new_dict:
+            if isinstance(new_dict, dict) and key in new_dict:
                 new_dict = new_dict[key]
             else:
-                return '{"key": "%s", "last_dict": %s}' % (key, json.dumps(new_dict))
+                return Response(
+                    json.dumps({'key': key, 'last_dict': new_dict}),
+                    mimetype='application/json',
+                )
 
-        return json.dumps(new_dict)
+        return Response(json.dumps(new_dict), mimetype='application/json')
 
     def add_endpoint(self):
         '''Set endpoits'''
