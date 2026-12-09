@@ -29,9 +29,9 @@ class Vehicle(object):
     '''packs messages as a vehicle would and parses them as MAVProxy does,
     so the module sees what comes off the wire'''
 
-    def __init__(self, contents):
+    def __init__(self, contents, sysid=1):
         self.contents = contents
-        self.mav = mavutil.mavlink.MAVLink(None, srcSystem=1, srcComponent=1)
+        self.mav = mavutil.mavlink.MAVLink(None, srcSystem=sysid, srcComponent=1)
         self.parser = mavutil.mavlink.MAVLink(None)
 
     def wire(self, msg):
@@ -183,3 +183,41 @@ def test_download_without_log_list(log):
         log.mavlink_packet(vehicle.log_data(1, ofs))
     assert finished(log)
     assert read(log.path) == vehicle.contents
+
+
+def test_erase_forgets_listed_sizes(log):
+    '''after an erase, log 1 is a new log; the old listed size must not
+    cut it short'''
+    old = Vehicle(contents(100))
+    log.mavlink_packet(old.log_entry(1, 100))
+    log.cmd_log(['erase'])
+    vehicle = Vehicle(contents(500))
+    start(log, vehicle)
+    for ofs in range(0, 500, LOG_DATA_LEN):
+        log.mavlink_packet(vehicle.log_data(1, ofs))
+    assert finished(log)
+    assert read(log.path) == vehicle.contents
+
+
+def test_size_listed_by_another_vehicle_is_not_used(log):
+    '''a size listed for vehicle 1 doesn't bound a download from vehicle 2'''
+    first = Vehicle(contents(100), sysid=1)
+    log.mavlink_packet(first.log_entry(1, 100))
+    log.settings.target_system = 2
+    vehicle = Vehicle(contents(500), sysid=2)
+    start(log, vehicle)
+    for ofs in range(0, 500, LOG_DATA_LEN):
+        log.mavlink_packet(vehicle.log_data(1, ofs))
+    assert finished(log)
+    assert read(log.path) == vehicle.contents
+
+
+def test_log_entry_during_download_keeps_size(log):
+    '''a LOG_ENTRY that arrives part way through doesn't move the end'''
+    vehicle = Vehicle(contents(200))
+    start(log, vehicle, 100)
+    log.mavlink_packet(vehicle.log_data(1, 0))
+    log.mavlink_packet(vehicle.log_entry(1, 200))
+    log.mavlink_packet(vehicle.log_data(1, 90))
+    assert finished(log)
+    assert read(log.path) == vehicle.contents[:100]
