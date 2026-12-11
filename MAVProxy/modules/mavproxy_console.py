@@ -792,10 +792,10 @@ class ConsoleModule(mp_module.MPModule):
             # The -180 here for for consistency with NAV_CONTROLLER_OUTPUT (-180->180), whereas HIGH_LATENCY2 is (0->360)
             self.console.set_status('WPBearing', 'Bearing %u' % ((msg.target_heading * 2) - 180))
             alt_error = "%s%s" % (self.height_string(msg.target_altitude - msg.altitude),
-                                  "(L)" if (msg.target_altitude - msg.altitude) > 0 else "(L)")
+                                  "(L)" if (msg.target_altitude - msg.altitude) > 0 else "(H)")
             self.console.set_status('AltError', 'AltError %s' % alt_error)
             self.console.set_status('AspdError', 'AspdError %s%s' % (self.speed_string((msg.airspeed_sp - msg.airspeed)/5),
-                                                                    "(L)" if (msg.airspeed_sp - msg.airspeed) > 0 else "(L)"))
+                                                                    "(L)" if (msg.airspeed_sp - msg.airspeed) > 0 else "(H)"))
             # The -180 here for for consistency with WIND (-180->180), whereas HIGH_LATENCY2 is (0->360)
             self.console.set_status('Wind', 'Wind %u/%s' % ((msg.wind_heading * 2) - 180, self.speed_string(msg.windspeed / 5)))
             self.console.set_status('Alt', 'Alt %s' % self.height_string(msg.altitude - self.module('terrain').ElevationModel.GetElevation(msg.latitude / 1E7, msg.longitude / 1E7)))
