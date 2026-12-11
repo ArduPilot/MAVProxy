@@ -20,6 +20,7 @@ class LogModule(mp_module.MPModule):
         self.download_set = set()
         self.download_file = None
         self.download_lognum = None
+        self.download_size = None
         self.download_filename = None
         self.download_start = None
         self.download_last_timestamp = None
@@ -50,23 +51,34 @@ class LogModule(mp_module.MPModule):
 
     def handle_log_data(self, m):
         '''handling incoming log data'''
-        if self.download_file is None:
+        if self.download_file is None or m.id != self.download_lognum:
             return
         # lose some data
         # import random
         # if random.uniform(0,1) < 0.05:
         #    print('dropping ', str(m))
         #    return
+        count = m.count
+        size = self.download_size
+        if size is not None and m.ofs + count > size:
+            # don't write past the size LOG_ENTRY gave for this log
+            if m.ofs < size:
+                count = size - m.ofs
+            elif len(self.download_set) == (size + 89) // 90:
+                # past the end with nothing missing: the download is complete
+                count = 0
+            else:
+                return
         if m.ofs != self.download_ofs:
             self.download_file.seek(m.ofs)
             self.download_ofs = m.ofs
-        if m.count != 0:
-            s = bytearray(m.data[:m.count])
+        if count != 0:
+            s = bytearray(m.data[:count])
             self.download_file.write(s)
             self.download_set.add(m.ofs // 90)
-            self.download_ofs += m.count
+            self.download_ofs += count
         self.download_last_timestamp = time.time()
-        if m.count == 0 or (m.count < 90 and len(self.download_set) == 1 + (m.ofs // 90)):
+        if count == 0 or (count < 90 and len(self.download_set) == 1 + (m.ofs // 90)):
             dt = time.time() - self.download_start
             if dt == 0:
                 dt = 0.0000001
@@ -198,6 +210,14 @@ class LogModule(mp_module.MPModule):
         '''download a log file'''
         print("Downloading log %u as %s" % (log_num, filename))
         self.download_lognum = log_num
+        # the listed size bounds the download; take it now so a later
+        # LOG_ENTRY can't change it part way, and only trust it if it came
+        # from the vehicle we are downloading from
+        entry = self.entries.get(log_num, None)
+        if entry is not None and self.message_is_from_primary_vehicle(entry):
+            self.download_size = entry.size
+        else:
+            self.download_size = None
         self.download_file = open(filename, "wb")
         self.master.mav.log_request_data_send(
             self.target_system,
@@ -236,6 +256,8 @@ class LogModule(mp_module.MPModule):
             )
 
         elif args[0] == "erase":
+            # the listed sizes are for logs that are about to be gone
+            self.entries = {}
             self.master.mav.log_erase_send(
                 self.target_system,
                 self.target_component
