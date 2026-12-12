@@ -13,7 +13,6 @@ from MAVProxy.modules.mavproxy_misseditor import me_event
 from MAVProxy.modules.mavproxy_misseditor.survey_preview import SurveyPreview
 import queue
 import copy
-import multiprocessing
 from types import SimpleNamespace
 MissionEditorEvent = me_event.MissionEditorEvent
 
@@ -268,7 +267,7 @@ class MissionEditorMain(object):
         # Mission Editor so other MAVProxy processes retain their existing
         # multiprocessing behaviour. All IPC passed to the child must come
         # from this same context.
-        self.mp_context = multiprocessing.get_context('spawn')
+        self.mp_context = multiproc.get_context('spawn')
         self.event_queue = self.mp_context.Queue()
         self.event_queue_lock = self.mp_context.Lock()
         self.gui_event_queue = self.mp_context.Queue()
@@ -284,7 +283,8 @@ class MissionEditorMain(object):
             target=self.child_task,
             args=(self.event_queue, self.event_queue_lock,
                   self.gui_event_queue, self.gui_event_queue_lock,
-                  self.close_window, elemodel, self.object_queue))
+                  self.close_window, elemodel, self.object_queue,
+                  mavutil.mavlink.__name__.rsplit('.', 1)[-1]))
         self.child.start()
 
         self.event_thread = MissionEditorEventThread(self, self.event_queue, self.event_queue_lock)
@@ -409,9 +409,10 @@ class MissionEditorMain(object):
                 me_event.MEGE_READ_MISSION, wploader=loader, read_id=read_id))
 
     @staticmethod
-    def child_task(q, l, gq, gl, cw_sem, elemodel, object_queue):
+    def child_task(q, l, gq, gl, cw_sem, elemodel, object_queue, dialect):
         '''child process - this holds GUI elements'''
         mp_util.child_close_fds()
+        mavutil.set_dialect(dialect)
 
         from MAVProxy.modules.lib import wx_processguard
         from ..lib.wx_loader import wx

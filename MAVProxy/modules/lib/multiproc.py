@@ -1,7 +1,7 @@
 '''
 multi-processing abstraction
-This wraps the multiprocessing module, using billiard on MacOS
-and multiprocessing on Linux and Windows
+This wraps multiprocessing, using billiard on macOS before Python 3.8
+and the standard library on current macOS, Linux and Windows.
 
 The key problem on MacOS is that you can't fork in any process that uses
 threading, which is almost all of processes as so many libraries use
@@ -58,6 +58,8 @@ class PipeQueue(object):
         return self.qsize() == 0
 
 import platform, os, sys
+# Allow callers to choose spawn without changing the process-wide start method.
+from multiprocessing import get_context as get_context
 
 # we use billiard (and forking disable) on MacOS, and also if USE_BILLIARD environment
 # is set. Using USE_BILLIARD allows for debugging of the crazy forking disable approach on

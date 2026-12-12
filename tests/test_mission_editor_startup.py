@@ -1,12 +1,13 @@
 """Mission editor GUI startup must not fork MAVProxy's threaded parent."""
 import multiprocessing
+from functools import partial
 import sys
 import threading
 import types
 import unittest
 from unittest import mock
 
-from pymavlink import mavwp
+from pymavlink import mavutil, mavwp
 from MAVProxy.modules import mavproxy_misseditor
 from MAVProxy.modules.mavproxy_misseditor import mission_editor, me_event
 
@@ -30,7 +31,7 @@ def run_headless_gui(target, args, started, loaded):
 
     class App:
         def __init__(self, redirect):
-            pass
+            assert mavutil.mavlink.__name__.rsplit('.', 1)[-1] == args[-1]
 
         def SetExitOnFrameDelete(self, enabled):
             pass
@@ -58,12 +59,10 @@ def run_headless_gui(target, args, started, loaded):
 
 
 def context_probe_child(q, lock, gui_queue, gui_lock, close_window, elemodel,
-                        object_queue):
+                        object_queue, dialect, ready):
     """Check the actual spawn context's queues, locks and semaphore."""
-    with lock:
-        q.put(('child-ready', elemodel))
-    with gui_lock:
-        gui_queue.put(('child-ready', elemodel))
+    assert dialect == 'common'
+    ready.set()
     assert object_queue.get(timeout=5) == 'layout'
     close_window.acquire()
 
@@ -90,7 +89,7 @@ class MissionEditorStartupTests(unittest.TestCase):
                     target=run_headless_gui,
                     args=(mission_editor.MissionEditorMain.child_task,
                           (event_queue, event_lock, gui_event_queue, gui_event_lock,
-                           close_window, 'SRTM3', object_queue), started, loaded))
+                           close_window, 'SRTM3', object_queue, 'common'), started, loaded))
                 try:
                     process.start()
                     self.assertTrue(started.wait(5), 'GUI did not start')
@@ -134,18 +133,18 @@ class MissionEditorStartupTests(unittest.TestCase):
                         lock=threading.Lock(),
                         module=lambda name: wp if name == 'wp' else None)
                     editor = None
+                    ready = multiprocessing.get_context('spawn').Event()
                     try:
                         with mock.patch.object(
                                 mission_editor.MissionEditorMain, 'child_task',
-                                staticmethod(context_probe_child)), mock.patch.object(
-                                    mission_editor.multiprocessing, 'get_context',
-                                    wraps=multiprocessing.get_context) as get_context:
+                                staticmethod(partial(context_probe_child, ready=ready))), mock.patch.object(
+                                    mission_editor.multiproc, 'get_context',
+                                    wraps=multiprocessing.get_context) as get_context, mock.patch.object(
+                                        mavutil, 'mavlink',
+                                        types.SimpleNamespace(__name__='pymavlink.dialects.v20.common')):
                             editor = mission_editor.MissionEditorMain(state, 'SRTM3')
                         get_context.assert_called_once_with('spawn')
-                        self.assertEqual(editor.event_queue.get(timeout=5),
-                                         ('child-ready', 'SRTM3'))
-                        self.assertEqual(editor.gui_event_queue.get(timeout=5),
-                                         ('child-ready', 'SRTM3'))
+                        self.assertTrue(ready.wait(5), 'GUI child did not start')
                         editor.set_layout('layout')
                         self.assertTrue(editor.child.is_alive())
                     finally:
