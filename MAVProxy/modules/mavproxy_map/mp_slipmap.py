@@ -68,6 +68,7 @@ class MPSlipMap():
 
         # ensure the map application is ready before returning
         if not self._wait_ready(timeout=5.0):
+            self.close()
             raise Exception("map not ready")
 
     def child_task(self):
@@ -194,8 +195,10 @@ class MPSlipMap():
         while time.time() - start_time < timeout:
             if self.app_ready.is_set():
                 return True
+            if not self.child.is_alive():
+                return self.app_ready.is_set()
             time.sleep(0.1)
-        return False
+        return self.app_ready.is_set()
 
 
 if __name__ == "__main__":

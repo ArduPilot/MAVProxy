@@ -1,0 +1,239 @@
+"""Failed module initialization must not leave partial registrations behind."""
+
+from contextlib import contextmanager
+import sys
+import threading
+import types
+import unittest
+from types import SimpleNamespace
+from unittest import mock
+
+from MAVProxy import mavproxy
+from MAVProxy.modules.lib import mp_module
+
+
+def _make_state():
+    state = mavproxy.MPState.__new__(mavproxy.MPState)
+    state.modules = []
+    state.public_modules = {}
+    state.multi_instance = {}
+    state.instance_count = {}
+    state.command_map = {}
+    state.completions = {}
+    state.completion_functions = {}
+    state.map = None
+    state.map_functions = {}
+    state.settings = SimpleNamespace(
+        moddebug=0,
+        guidedalt=100,
+        flytoframe='AboveHome',
+    )
+    state.master = lambda: None
+    return state
+
+
+@contextmanager
+def _patch_mpslipmap(replacement):
+    try:
+        from MAVProxy.modules.mavproxy_map import mp_slipmap
+    except ImportError:
+        from MAVProxy.modules import mavproxy_map
+        fake_slipmap = types.ModuleType('MAVProxy.modules.mavproxy_map.mp_slipmap')
+        fake_slipmap.MPSlipMap = replacement
+        fake_slipmap.SlipDefaultPopup = mock.Mock()
+        had_attr = hasattr(mavproxy_map, 'mp_slipmap')
+        old_attr = getattr(mavproxy_map, 'mp_slipmap', None)
+        with mock.patch.dict(
+            sys.modules, {'MAVProxy.modules.mavproxy_map.mp_slipmap': fake_slipmap}
+        ):
+            mavproxy_map.mp_slipmap = fake_slipmap
+            try:
+                yield
+            finally:
+                if had_attr:
+                    mavproxy_map.mp_slipmap = old_attr
+                elif hasattr(mavproxy_map, 'mp_slipmap'):
+                    delattr(mavproxy_map, 'mp_slipmap')
+    else:
+        with mock.patch.object(mp_slipmap, 'MPSlipMap', replacement):
+            yield
+
+
+class LoadModuleCleanupTests(unittest.TestCase):
+    def setUp(self):
+        self._had_mpstate = hasattr(mavproxy, 'mpstate')
+        self.prev_mpstate = getattr(mavproxy, 'mpstate', None)
+        self.state = _make_state()
+        mavproxy.mpstate = self.state
+
+    def tearDown(self):
+        if self._had_mpstate:
+            mavproxy.mpstate = self.prev_mpstate
+        elif hasattr(mavproxy, 'mpstate'):
+            delattr(mavproxy, 'mpstate')
+
+    def test_failed_map_init_does_not_leave_zombie_public_module(self):
+        with _patch_mpslipmap(mock.Mock(side_effect=Exception('map not ready'))):
+            with self.assertRaisesRegex(Exception, 'map not ready'):
+                self.state.load_module('map', quiet=True)
+
+        self.assertEqual(self.state.modules, [])
+        self.assertIsNone(self.state.module('map'))
+        self.assertEqual(self.state.public_modules, {})
+        self.assertEqual(self.state.multi_instance, {})
+        self.assertEqual(self.state.instance_count, {})
+        self.assertEqual(self.state.command_map, {})
+        self.assertEqual(self.state.completions, {})
+        self.assertIsNone(self.state.map)
+        self.assertEqual(self.state.map_functions, {})
+
+        # A subsequent retry gets instance 1 ('map'), not 'map2'.
+        with _patch_mpslipmap(mock.Mock(return_value=mock.Mock())):
+            self.assertTrue(self.state.load_module('map', quiet=True))
+
+        self.assertIn('map', self.state.public_modules)
+        self.assertEqual(self.state.public_modules['map'].name, 'map')
+        self.assertEqual(self.state.public_modules['map'].instance, 1)
+        self.assertEqual(self.state.instance_count['map'], 1)
+
+    def test_import_error_during_init_rolls_back_registration(self):
+        class FailingImportModule(mp_module.MPModule):
+            def __init__(self, mpstate):
+                super().__init__(
+                    mpstate, 'fakemap', 'fake map', public=True, multi_instance=True
+                )
+                self.add_command('fakemap', lambda args: None, 'fake map cmd', ['opt'])
+                raise ImportError('missing optional dependency')
+
+        fake_mod = types.ModuleType('MAVProxy.modules.mavproxy_fakemap')
+        fake_mod.init = lambda mpstate: FailingImportModule(mpstate)
+
+        with mock.patch.object(mavproxy, 'import_package', return_value=fake_mod), \
+                mock.patch.object(mavproxy, 'reload', return_value=fake_mod), \
+                mock.patch('builtins.print'):
+            ok = self.state.load_module('fakemap', quiet=True)
+
+        self.assertFalse(ok)
+        self.assertEqual(self.state.modules, [])
+        self.assertIsNone(self.state.module('fakemap'))
+        self.assertEqual(self.state.public_modules, {})
+        self.assertEqual(self.state.multi_instance, {})
+        self.assertEqual(self.state.instance_count, {})
+        self.assertEqual(self.state.command_map, {})
+        self.assertEqual(self.state.completions, {})
+
+    def test_second_instance_failure_preserves_first_instance(self):
+        first_map = mock.Mock()
+        with _patch_mpslipmap(mock.Mock(return_value=first_map)):
+            self.assertTrue(self.state.load_module('map', quiet=True))
+            first_module = self.state.module('map')
+            self.assertIsNotNone(first_module)
+
+        with _patch_mpslipmap(mock.Mock(side_effect=Exception('map not ready'))):
+            with self.assertRaisesRegex(Exception, 'map not ready'):
+                self.state.load_module('map', quiet=True)
+
+        self.assertEqual(len(self.state.modules), 1)
+        self.assertIs(self.state.module('map'), first_module)
+        self.assertIsNone(self.state.module('map2'))
+        self.assertEqual(self.state.multi_instance['map'], [first_module])
+        self.assertEqual(self.state.instance_count['map'], 1)
+        self.assertIs(self.state.map, first_map)
+        self.assertIn('draw_lines', self.state.map_functions)
+
+    def test_non_mpmodule_return_and_command_map_identity_preserved(self):
+        cmd_map_ref = self.state.command_map
+        cmd_map_ref['existing'] = (lambda args: None, 'existing')
+
+        class PartialModule(mp_module.MPModule):
+            def __init__(self, mpstate):
+                super().__init__(mpstate, 'badmod', 'bad', public=True)
+                self.add_command('badcmd', lambda args: None, 'bad cmd', ['x'])
+                self.add_completion_function('(BAD)', lambda text: [])
+
+        fake_mod = types.ModuleType('MAVProxy.modules.mavproxy_badmod')
+
+        def bad_init(mpstate):
+            PartialModule(mpstate)
+            return None
+
+        fake_mod.init = bad_init
+
+        with mock.patch.object(mavproxy, 'import_package', return_value=fake_mod), \
+                mock.patch.object(mavproxy, 'reload', return_value=fake_mod), \
+                mock.patch('builtins.print'):
+            ok = self.state.load_module('badmod', quiet=True)
+
+        self.assertFalse(ok)
+        self.assertIs(self.state.command_map, cmd_map_ref)
+        self.assertEqual(list(cmd_map_ref.keys()), ['existing'])
+        self.assertNotIn('badmod', self.state.public_modules)
+        self.assertNotIn('badcmd', self.state.completions)
+        self.assertNotIn('(BAD)', self.state.completion_functions)
+
+
+class SlipMapWaitReadyTests(unittest.TestCase):
+    def _import_mp_slipmap(self):
+        try:
+            from MAVProxy.modules.mavproxy_map import mp_slipmap
+            return mp_slipmap
+        except ImportError:
+            from MAVProxy.modules import mavproxy_map
+            fake_wx = types.ModuleType('wx')
+            fake_win_layout = types.ModuleType('MAVProxy.modules.lib.win_layout')
+            fake_mp_tile = types.ModuleType('MAVProxy.modules.mavproxy_map.mp_tile')
+            fake_slipmap_util = types.ModuleType('MAVProxy.modules.mavproxy_map.mp_slipmap_util')
+            had_attr = hasattr(mavproxy_map, 'mp_slipmap')
+            old_attr = getattr(mavproxy_map, 'mp_slipmap', None)
+            with mock.patch.dict(
+                sys.modules,
+                {
+                    'wx': fake_wx,
+                    'MAVProxy.modules.lib.win_layout': fake_win_layout,
+                    'MAVProxy.modules.mavproxy_map.mp_tile': fake_mp_tile,
+                    'MAVProxy.modules.mavproxy_map.mp_slipmap_util': fake_slipmap_util,
+                },
+            ):
+                sys.modules.pop('MAVProxy.modules.mavproxy_map.mp_slipmap', None)
+                from MAVProxy.modules.mavproxy_map import mp_slipmap
+                self.addCleanup(sys.modules.pop, 'MAVProxy.modules.mavproxy_map.mp_slipmap', None)
+                if had_attr:
+                    self.addCleanup(setattr, mavproxy_map, 'mp_slipmap', old_attr)
+                else:
+                    self.addCleanup(
+                        lambda: hasattr(mavproxy_map, 'mp_slipmap') and delattr(mavproxy_map, 'mp_slipmap')
+                    )
+                return mp_slipmap
+
+    def test_wait_ready_returns_immediately_when_child_exits(self):
+        mp_slipmap = self._import_mp_slipmap()
+        slip = mp_slipmap.MPSlipMap.__new__(mp_slipmap.MPSlipMap)
+        slip.app_ready = threading.Event()
+        slip.child = mock.Mock()
+        slip.child.is_alive.return_value = False
+
+        with mock.patch.object(mp_slipmap.time, 'sleep') as sleep_mock:
+            self.assertFalse(slip._wait_ready(timeout=5.0))
+        sleep_mock.assert_not_called()
+
+    def test_init_closes_child_when_map_not_ready(self):
+        mp_slipmap = self._import_mp_slipmap()
+        fake_child = mock.Mock()
+        fake_child.is_alive.return_value = False
+        fake_event = threading.Event()
+        fake_sem = threading.Semaphore(1)
+
+        with mock.patch.object(mp_slipmap.multiproc, 'Event', return_value=fake_event), \
+                mock.patch.object(mp_slipmap.multiproc, 'Queue', return_value=mock.Mock()), \
+                mock.patch.object(mp_slipmap.multiproc, 'Semaphore', return_value=fake_sem), \
+                mock.patch.object(mp_slipmap.multiproc, 'Process', return_value=fake_child), \
+                mock.patch.object(mp_slipmap.MPSlipMap, 'close') as close_mock:
+            with self.assertRaisesRegex(Exception, 'map not ready'):
+                mp_slipmap.MPSlipMap()
+
+        fake_child.start.assert_called_once()
+        close_mock.assert_called_once()
+
+
+if __name__ == '__main__':
+    unittest.main()

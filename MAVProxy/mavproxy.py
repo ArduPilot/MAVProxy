@@ -398,10 +398,62 @@ class MPState(object):
         ex = None
         ex_modpath = None
         for modpath in modpaths:
+            prev_modules_len = len(mpstate.modules)
+            prev_public = dict(mpstate.public_modules)
+            prev_multi = {k: list(v) for k, v in mpstate.multi_instance.items()}
+            prev_counts = dict(mpstate.instance_count)
+            prev_commands = dict(mpstate.command_map) if mpstate.command_map is not None else None
+            prev_completions = dict(mpstate.completions)
+            prev_completion_fns = (
+                dict(mpstate.completion_functions)
+                if getattr(mpstate, 'completion_functions', None) is not None
+                else None
+            )
+            prev_map = mpstate.map
+            prev_map_functions = dict(mpstate.map_functions)
+
+            def restore_module_state():
+                loaded = {mod for (mod, _) in mpstate.modules}
+                for name, mod in list(mpstate.public_modules.items()):
+                    if mod not in loaded and mod is not prev_public.get(name):
+                        if name in prev_public:
+                            mpstate.public_modules[name] = prev_public[name]
+                        else:
+                            del mpstate.public_modules[name]
+                for base_name, instances in list(mpstate.multi_instance.items()):
+                    prev_ids = {id(mod) for mod in prev_multi.get(base_name, ())}
+                    kept = [mod for mod in instances if mod in loaded or id(mod) in prev_ids]
+                    if len(kept) != len(instances):
+                        if kept:
+                            mpstate.multi_instance[base_name] = kept
+                        else:
+                            del mpstate.multi_instance[base_name]
+                        if base_name in prev_counts:
+                            mpstate.instance_count[base_name] = prev_counts[base_name]
+                        else:
+                            mpstate.instance_count.pop(base_name, None)
+                if len(mpstate.modules) == prev_modules_len:
+                    if prev_commands is not None and mpstate.command_map is not None:
+                        mpstate.command_map.clear()
+                        mpstate.command_map.update(prev_commands)
+                    mpstate.completions.clear()
+                    mpstate.completions.update(prev_completions)
+                    if (prev_completion_fns is not None and
+                            getattr(mpstate, 'completion_functions', None) is not None):
+                        mpstate.completion_functions.clear()
+                        mpstate.completion_functions.update(prev_completion_fns)
+                    mpstate.map = prev_map
+                    mpstate.map_functions.clear()
+                    mpstate.map_functions.update(prev_map_functions)
+
             try:
                 m = import_package(modpath)
                 reload(m)
-                module = m.init(mpstate, **kwargs)
+                try:
+                    module = m.init(mpstate, **kwargs)
+                except BaseException:
+                    restore_module_state()
+                    raise
                 if isinstance(module, mp_module.MPModule):
                     mpstate.modules.append((module, m))
                     if not quiet:
@@ -411,6 +463,7 @@ class MPState(object):
                             print("Loaded module %s" % (modname,))
                     return True
                 else:
+                    restore_module_state()
                     ex = "%s.init did not return a MPModule instance" % modname
                     break
             except ImportError as msg:
