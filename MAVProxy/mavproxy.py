@@ -1872,6 +1872,23 @@ if __name__ == '__main__':
 
     # load signing early to allow for use of ~/.mavproxy/signing.keys
     standard_modules = opts.default_modules.split(',')
+    if mavversion == "1":
+        # wp, rally, and fence require MAVLink 2.0; use MAVLink 1.0 compat modules
+        mav10_module_map = {
+            'wp': 'oldwp',
+            'rally': None,
+            'fence': None,
+        }
+        filtered_modules = []
+        for mod in standard_modules:
+            if mod in mav10_module_map:
+                replacement = mav10_module_map[mod]
+                if replacement is not None:
+                    filtered_modules.append(replacement)
+            else:
+                filtered_modules.append(mod)
+        standard_modules = filtered_modules
+
     if 'signing' in standard_modules:
         mpstate.load_module('signing', quiet=True)
 
