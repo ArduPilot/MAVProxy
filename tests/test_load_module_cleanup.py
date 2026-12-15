@@ -278,6 +278,75 @@ class LoadModuleCleanupTests(unittest.TestCase):
         self.assertIsNone(self.state.map)
         self.assertEqual(self.state.map_functions, {})
 
+    def test_failed_retry_does_not_restore_unloaded_public_module(self):
+        old_mod = mock.Mock(name='old_map_mod')
+        self.state.public_modules['map'] = old_mod
+
+        class FailingRetryMap(mp_module.MPModule):
+            def __init__(self, mpstate):
+                super().__init__(
+                    mpstate, 'map', 'map', public=True, multi_instance=True
+                )
+                raise RuntimeError('retry failed')
+
+        fake_mod = types.ModuleType('MAVProxy.modules.mavproxy_map')
+        fake_mod.init = lambda mpstate: FailingRetryMap(mpstate)
+
+        with mock.patch.object(mavproxy, 'import_package', return_value=fake_mod), \
+                mock.patch.object(mavproxy, 'reload', return_value=fake_mod):
+            with self.assertRaisesRegex(RuntimeError, 'retry failed'):
+                self.state.load_module('map', quiet=True)
+
+        self.assertIsNone(self.state.module('map'))
+        self.assertNotIn('map', self.state.public_modules)
+        self.assertEqual(self.state.multi_instance, {})
+        self.assertEqual(self.state.instance_count, {})
+
+    def test_failed_retry_does_not_restore_dead_prev_map(self):
+        old_map = mock.Mock(name='old_map')
+        old_map.is_alive.return_value = False
+        old_draw = mock.Mock(name='old_draw')
+        self.state.map = old_map
+        self.state.map_functions = {'draw_lines': old_draw}
+
+        fake_mod = types.ModuleType('MAVProxy.modules.mavproxy_map')
+
+        def fail_after_unload_and_new_map(mpstate):
+            mpstate.map = None
+            mpstate.map_functions = {}
+            mpstate.map = mock.Mock(name='new_map')
+            mpstate.map_functions = {'draw_lines': mock.Mock(name='new_draw')}
+            raise RuntimeError('late map failure')
+
+        fake_mod.init = fail_after_unload_and_new_map
+        with mock.patch.object(mavproxy, 'import_package', return_value=fake_mod), \
+                mock.patch.object(mavproxy, 'reload', return_value=fake_mod):
+            with self.assertRaisesRegex(RuntimeError, 'late map failure'):
+                self.state.load_module('map', quiet=True)
+
+        self.assertIsNone(self.state.map)
+        self.assertEqual(self.state.map_functions, {})
+
+        alive_map = mock.Mock(name='alive_map')
+        alive_map.is_alive.return_value = True
+        alive_draw = mock.Mock(name='alive_draw')
+        self.state.map = alive_map
+        self.state.map_functions = {'draw_lines': alive_draw}
+
+        def fail_overwriting_alive_map(mpstate):
+            mpstate.map = mock.Mock(name='retry_map')
+            mpstate.map_functions = {'draw_lines': mock.Mock(name='retry_draw')}
+            raise RuntimeError('late retry failure')
+
+        fake_mod.init = fail_overwriting_alive_map
+        with mock.patch.object(mavproxy, 'import_package', return_value=fake_mod), \
+                mock.patch.object(mavproxy, 'reload', return_value=fake_mod):
+            with self.assertRaisesRegex(RuntimeError, 'late retry failure'):
+                self.state.load_module('map', quiet=True)
+
+        self.assertIs(self.state.map, alive_map)
+        self.assertEqual(self.state.map_functions, {'draw_lines': alive_draw})
+
 
 class SlipMapWaitReadyTests(unittest.TestCase):
     def _import_mp_slipmap(self):

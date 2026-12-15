@@ -416,7 +416,7 @@ class MPState(object):
                 loaded_ids = {id(mod) for (mod, _) in mpstate.modules}
                 for name, mod in list(mpstate.public_modules.items()):
                     if id(mod) not in loaded_ids and mod is not prev_public.get(name):
-                        if name in prev_public:
+                        if name in prev_public and id(prev_public[name]) in loaded_ids:
                             mpstate.public_modules[name] = prev_public[name]
                         else:
                             del mpstate.public_modules[name]
@@ -450,11 +450,17 @@ class MPState(object):
                             getattr(mpstate, 'completion_functions', None) is not None):
                         mpstate.completion_functions.clear()
                         mpstate.completion_functions.update(prev_completion_fns)
+                    prev_map_dead = (
+                        prev_map is not None and
+                        callable(getattr(prev_map, 'is_alive', None)) and
+                        not prev_map.is_alive()
+                    )
                     if mpstate.map is not None and mpstate.map is not prev_map:
-                        mpstate.map = prev_map
+                        mpstate.map = None if prev_map_dead else prev_map
                     if mpstate.map_functions and mpstate.map_functions != prev_map_functions:
                         mpstate.map_functions.clear()
-                        mpstate.map_functions.update(prev_map_functions)
+                        if not prev_map_dead:
+                            mpstate.map_functions.update(prev_map_functions)
 
             try:
                 m = import_package(modpath)
