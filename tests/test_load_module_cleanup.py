@@ -171,6 +171,36 @@ class LoadModuleCleanupTests(unittest.TestCase):
         self.assertNotIn('badcmd', self.state.completions)
         self.assertNotIn('(BAD)', self.state.completion_functions)
 
+    def test_unhashable_module_rollback(self):
+        class UnhashableModule(mp_module.MPModule):
+            def __init__(self, mpstate, fail=False):
+                super().__init__(
+                    mpstate, 'eqmod', 'unhashable', public=True, multi_instance=True
+                )
+                self.add_command('eqcmd', lambda args: None, 'eq cmd', ['x'])
+                if fail:
+                    raise RuntimeError('boom')
+
+            def __eq__(self, other):
+                return self is other
+
+        ok_mod = types.ModuleType('MAVProxy.modules.mavproxy_eqmod')
+        ok_mod.init = lambda mpstate: UnhashableModule(mpstate, fail=False)
+        with mock.patch.object(mavproxy, 'import_package', return_value=ok_mod), \
+                mock.patch.object(mavproxy, 'reload', return_value=ok_mod):
+            self.assertTrue(self.state.load_module('eqmod', quiet=True))
+
+        fail_mod = types.ModuleType('MAVProxy.modules.mavproxy_eqmod')
+        fail_mod.init = lambda mpstate: UnhashableModule(mpstate, fail=True)
+        with mock.patch.object(mavproxy, 'import_package', return_value=fail_mod), \
+                mock.patch.object(mavproxy, 'reload', return_value=fail_mod):
+            with self.assertRaisesRegex(RuntimeError, 'boom'):
+                self.state.load_module('eqmod', quiet=True)
+
+        self.assertEqual(len(self.state.modules), 1)
+        self.assertEqual(self.state.instance_count['eqmod'], 1)
+        self.assertEqual(len(self.state.multi_instance['eqmod']), 1)
+
 
 class SlipMapWaitReadyTests(unittest.TestCase):
     def _import_mp_slipmap(self):
@@ -233,6 +263,22 @@ class SlipMapWaitReadyTests(unittest.TestCase):
 
         fake_child.start.assert_called_once()
         close_mock.assert_called_once()
+
+    def test_close_escalates_to_kill_when_child_ignores_terminate(self):
+        mp_slipmap = self._import_mp_slipmap()
+        slip = mp_slipmap.MPSlipMap.__new__(mp_slipmap.MPSlipMap)
+        slip.close_window = mock.Mock()
+        slip.child = mock.Mock()
+        slip.child.is_alive.side_effect = [True, True]
+
+        slip.close()
+
+        slip.close_window.release.assert_called_once()
+        slip.child.terminate.assert_called_once()
+        slip.child.kill.assert_called_once()
+        self.assertEqual(
+            slip.child.join.mock_calls, [mock.call(3), mock.call(2), mock.call(2)]
+        )
 
 
 if __name__ == '__main__':

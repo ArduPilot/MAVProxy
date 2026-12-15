@@ -100,15 +100,14 @@ class MPSlipMap():
     def close(self):
         '''close the window'''
         self.close_window.release()
-        count = 0
-        while self.child.is_alive() and count < 30: # 3 seconds to die...
-            time.sleep(0.1)  # ?
-            count += 1
-
+        self.child.join(3)
         if self.child.is_alive():
             self.child.terminate()
-
-        self.child.join()
+            self.child.join(2)
+        if self.child.is_alive():
+            # A forked GUI may inherit MAVProxy's non-exiting SIGTERM handler.
+            self.child.kill()
+            self.child.join(2)
 
     def is_alive(self):
         '''check if graph is still going'''

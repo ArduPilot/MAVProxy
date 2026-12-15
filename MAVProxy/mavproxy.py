@@ -413,25 +413,27 @@ class MPState(object):
             prev_map_functions = dict(mpstate.map_functions)
 
             def restore_module_state():
-                loaded = {mod for (mod, _) in mpstate.modules}
+                loaded_ids = {id(mod) for (mod, _) in mpstate.modules}
                 for name, mod in list(mpstate.public_modules.items()):
-                    if mod not in loaded and mod is not prev_public.get(name):
+                    if id(mod) not in loaded_ids and mod is not prev_public.get(name):
                         if name in prev_public:
                             mpstate.public_modules[name] = prev_public[name]
                         else:
                             del mpstate.public_modules[name]
                 for base_name, instances in list(mpstate.multi_instance.items()):
                     prev_ids = {id(mod) for mod in prev_multi.get(base_name, ())}
-                    kept = [mod for mod in instances if mod in loaded or id(mod) in prev_ids]
+                    kept = [mod for mod in instances if id(mod) in loaded_ids or id(mod) in prev_ids]
                     if len(kept) != len(instances):
                         if kept:
                             mpstate.multi_instance[base_name] = kept
+                            mpstate.instance_count[base_name] = max(prev_counts.get(base_name, 0), len(kept))
                         else:
                             del mpstate.multi_instance[base_name]
-                        if base_name in prev_counts:
-                            mpstate.instance_count[base_name] = prev_counts[base_name]
-                        else:
-                            mpstate.instance_count.pop(base_name, None)
+                            if base_name in prev_counts:
+                                mpstate.instance_count[base_name] = prev_counts[base_name]
+                            else:
+                                mpstate.instance_count.pop(base_name, None)
+                # Skip shared command/completion/map rollback if init() already loaded a nested module.
                 if len(mpstate.modules) == prev_modules_len:
                     if prev_commands is not None and mpstate.command_map is not None:
                         mpstate.command_map.clear()
