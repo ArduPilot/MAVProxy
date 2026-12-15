@@ -426,7 +426,13 @@ class MPState(object):
                     if len(kept) != len(instances):
                         if kept:
                             mpstate.multi_instance[base_name] = kept
-                            mpstate.instance_count[base_name] = max(prev_counts.get(base_name, 0), len(kept))
+                            max_instance = max(
+                                (getattr(mod, 'instance', 0) for mod in kept),
+                                default=0,
+                            )
+                            mpstate.instance_count[base_name] = max(
+                                prev_counts.get(base_name, 0), len(kept), max_instance
+                            )
                         else:
                             del mpstate.multi_instance[base_name]
                             if base_name in prev_counts:
@@ -444,9 +450,11 @@ class MPState(object):
                             getattr(mpstate, 'completion_functions', None) is not None):
                         mpstate.completion_functions.clear()
                         mpstate.completion_functions.update(prev_completion_fns)
-                    mpstate.map = prev_map
-                    mpstate.map_functions.clear()
-                    mpstate.map_functions.update(prev_map_functions)
+                    if mpstate.map is not None and mpstate.map is not prev_map:
+                        mpstate.map = prev_map
+                    if mpstate.map_functions and mpstate.map_functions != prev_map_functions:
+                        mpstate.map_functions.clear()
+                        mpstate.map_functions.update(prev_map_functions)
 
             try:
                 m = import_package(modpath)

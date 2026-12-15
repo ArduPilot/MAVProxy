@@ -201,6 +201,83 @@ class LoadModuleCleanupTests(unittest.TestCase):
         self.assertEqual(self.state.instance_count['eqmod'], 1)
         self.assertEqual(len(self.state.multi_instance['eqmod']), 1)
 
+    def test_failed_outer_load_preserves_max_surviving_instance_count(self):
+        class NestedMultiModule(mp_module.MPModule):
+            def __init__(self, mpstate, fail=False):
+                super().__init__(
+                    mpstate, 'mx', 'nested multi', public=True, multi_instance=True
+                )
+                if fail:
+                    mpstate.load_module('mx', quiet=True)
+                    raise RuntimeError('outer boom')
+
+        outer_mod = types.ModuleType('MAVProxy.modules.mavproxy_mx')
+        outer_mod.init = lambda mpstate: NestedMultiModule(mpstate, fail=True)
+        inner_mod = types.ModuleType('MAVProxy.modules.mavproxy_mx')
+        inner_mod.init = lambda mpstate: NestedMultiModule(mpstate, fail=False)
+        retry_mod = types.ModuleType('MAVProxy.modules.mavproxy_mx')
+        retry_mod.init = lambda mpstate: NestedMultiModule(mpstate, fail=False)
+
+        with mock.patch.object(
+            mavproxy, 'import_package', side_effect=[outer_mod, inner_mod, retry_mod]
+        ), mock.patch.object(
+            mavproxy, 'reload', side_effect=[outer_mod, inner_mod, retry_mod]
+        ):
+            with self.assertRaisesRegex(RuntimeError, 'outer boom'):
+                self.state.load_module('mx', quiet=True)
+
+            self.assertEqual(self.state.instance_count['mx'], 2)
+            self.assertEqual(len(self.state.multi_instance['mx']), 1)
+            self.assertIn('mx2', self.state.public_modules)
+            surviving = self.state.public_modules['mx2']
+
+            self.assertTrue(self.state.load_module('mx', quiet=True))
+
+        self.assertIs(self.state.public_modules['mx2'], surviving)
+        self.assertIn('mx3', self.state.public_modules)
+        self.assertEqual(self.state.public_modules['mx3'].instance, 3)
+        self.assertEqual(self.state.instance_count['mx'], 3)
+
+    def test_failed_retry_does_not_resurrect_map_cleared_by_unload(self):
+        old_map = mock.Mock(name='old_map')
+        old_draw = mock.Mock(name='old_draw')
+        self.state.map = old_map
+        self.state.map_functions = {'draw_lines': old_draw}
+
+        fake_mod = types.ModuleType('MAVProxy.modules.mavproxy_map')
+
+        def fail_after_unload_clears_map(mpstate):
+            # Simulate a timed-out unload thread clearing the map mid-retry.
+            mpstate.map = None
+            mpstate.map_functions = {}
+            raise RuntimeError('map retry failed')
+
+        fake_mod.init = fail_after_unload_clears_map
+        with mock.patch.object(mavproxy, 'import_package', return_value=fake_mod), \
+                mock.patch.object(mavproxy, 'reload', return_value=fake_mod):
+            with self.assertRaisesRegex(RuntimeError, 'map retry failed'):
+                self.state.load_module('map', quiet=True)
+
+        self.assertIsNone(self.state.map)
+        self.assertEqual(self.state.map_functions, {})
+
+        new_map = mock.Mock(name='new_map')
+        new_draw = mock.Mock(name='new_draw')
+
+        def fail_after_installing_new_map(mpstate):
+            mpstate.map = new_map
+            mpstate.map_functions = {'draw_lines': new_draw}
+            raise RuntimeError('late map failure')
+
+        fake_mod.init = fail_after_installing_new_map
+        with mock.patch.object(mavproxy, 'import_package', return_value=fake_mod), \
+                mock.patch.object(mavproxy, 'reload', return_value=fake_mod):
+            with self.assertRaisesRegex(RuntimeError, 'late map failure'):
+                self.state.load_module('map', quiet=True)
+
+        self.assertIsNone(self.state.map)
+        self.assertEqual(self.state.map_functions, {})
+
 
 class SlipMapWaitReadyTests(unittest.TestCase):
     def _import_mp_slipmap(self):
