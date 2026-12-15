@@ -398,7 +398,7 @@ class MPState(object):
         ex = None
         ex_modpath = None
         for modpath in modpaths:
-            prev_modules_len = len(mpstate.modules)
+            prev_module_ids = [id(mod) for (mod, _) in mpstate.modules]
             prev_public = dict(mpstate.public_modules)
             prev_multi = {k: list(v) for k, v in mpstate.multi_instance.items()}
             prev_counts = dict(mpstate.instance_count)
@@ -439,17 +439,36 @@ class MPState(object):
                                 mpstate.instance_count[base_name] = prev_counts[base_name]
                             else:
                                 mpstate.instance_count.pop(base_name, None)
-                # Skip shared command/completion/map rollback if init() already loaded a nested module.
-                if len(mpstate.modules) == prev_modules_len:
+
+                def is_unloaded_module_callback(cb):
+                    target = getattr(cb, 'func', cb)
+                    owner = getattr(target, '__self__', None)
+                    return (
+                        isinstance(owner, mp_module.MPModule) and
+                        id(owner) not in loaded_ids
+                    )
+
+                # Skip shared command/completion/map rollback if init() changed loaded modules.
+                if [id(mod) for (mod, _) in mpstate.modules] == prev_module_ids:
+                    skipped_commands = set()
                     if prev_commands is not None and mpstate.command_map is not None:
                         mpstate.command_map.clear()
-                        mpstate.command_map.update(prev_commands)
+                        for cmd_name, entry in prev_commands.items():
+                            cb = entry[0] if isinstance(entry, tuple) and entry else None
+                            if is_unloaded_module_callback(cb):
+                                skipped_commands.add(cmd_name)
+                            else:
+                                mpstate.command_map[cmd_name] = entry
                     mpstate.completions.clear()
-                    mpstate.completions.update(prev_completions)
+                    for cmd_name, comp in prev_completions.items():
+                        if cmd_name not in skipped_commands:
+                            mpstate.completions[cmd_name] = comp
                     if (prev_completion_fns is not None and
                             getattr(mpstate, 'completion_functions', None) is not None):
                         mpstate.completion_functions.clear()
-                        mpstate.completion_functions.update(prev_completion_fns)
+                        for fn_name, cb in prev_completion_fns.items():
+                            if not is_unloaded_module_callback(cb):
+                                mpstate.completion_functions[fn_name] = cb
                     prev_map_dead = (
                         prev_map is not None and
                         callable(getattr(prev_map, 'is_alive', None)) and

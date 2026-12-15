@@ -347,6 +347,94 @@ class LoadModuleCleanupTests(unittest.TestCase):
         self.assertIs(self.state.map, alive_map)
         self.assertEqual(self.state.map_functions, {'draw_lines': alive_draw})
 
+    def test_failed_retry_does_not_restore_unloaded_command_owner(self):
+        live_mod = mp_module.MPModule(self.state, 'live', 'live')
+        self.state.modules.append((live_mod, None))
+        live_mod.add_command('live', live_mod.idle_task, 'live cmd', ['ok'])
+        live_mod.add_completion_function('(LIVE)', live_mod.idle_task)
+
+        self.state.command_map['builtin'] = (lambda args: None, 'builtin')
+
+        old_mod = mp_module.MPModule(
+            self.state, 'map', 'map', public=True, multi_instance=True
+        )
+        old_mod.add_command('map', old_mod.idle_task, 'old map', ['zoom'])
+        old_mod.add_completion_function('(OLDMAP)', old_mod.idle_task)
+        self.state.multi_instance.clear()
+        self.state.instance_count.clear()
+        self.state.public_modules.clear()
+
+        old_cam = mp_module.MPModule(self.state, 'camera', 'cam')
+        old_cam.add_command('camera', old_cam.idle_task, 'cam', ['view'])
+
+        class FailingRetryMap(mp_module.MPModule):
+            def __init__(self, mpstate):
+                super().__init__(
+                    mpstate, 'map', 'map', public=True, multi_instance=True
+                )
+                self.add_command('map', self.idle_task, 'new map', ['center'])
+                mpstate.command_map.pop('camera', None)
+                mpstate.completions.pop('camera', None)
+                raise RuntimeError('late map failure')
+
+        fake_mod = types.ModuleType('MAVProxy.modules.mavproxy_map')
+        fake_mod.init = lambda mpstate: FailingRetryMap(mpstate)
+
+        with mock.patch.object(mavproxy, 'import_package', return_value=fake_mod), \
+                mock.patch.object(mavproxy, 'reload', return_value=fake_mod):
+            with self.assertRaisesRegex(RuntimeError, 'late map failure'):
+                self.state.load_module('map', quiet=True)
+
+        self.assertNotIn('map', self.state.command_map)
+        self.assertNotIn('map', self.state.completions)
+        self.assertNotIn('(OLDMAP)', self.state.completion_functions)
+        self.assertNotIn('camera', self.state.command_map)
+        self.assertNotIn('camera', self.state.completions)
+        self.assertIn('live', self.state.command_map)
+        self.assertEqual(self.state.command_map['live'][0], live_mod.idle_task)
+        self.assertEqual(self.state.completions['live'], ['ok'])
+        self.assertIn('(LIVE)', self.state.completion_functions)
+        self.assertIn('builtin', self.state.command_map)
+
+    def test_failed_load_preserves_swapped_module_commands(self):
+        class SimpleCmdModule(mp_module.MPModule):
+            def __init__(self, mpstate, name):
+                super().__init__(mpstate, name, name)
+                self.add_command(name, self.idle_task, name + ' cmd', [name])
+
+        orig_mod = types.ModuleType('MAVProxy.modules.mavproxy_orig')
+        orig_mod.init = lambda mpstate: SimpleCmdModule(mpstate, 'orig')
+        repl_mod = types.ModuleType('MAVProxy.modules.mavproxy_repl')
+        repl_mod.init = lambda mpstate: SimpleCmdModule(mpstate, 'repl')
+
+        def swap_and_fail(mpstate):
+            mpstate.modules[:] = [
+                (m, pm) for (m, pm) in mpstate.modules if m.name != 'orig'
+            ]
+            mpstate.command_map.pop('orig', None)
+            mpstate.completions.pop('orig', None)
+            mpstate.load_module('repl', quiet=True)
+            raise RuntimeError('swapper boom')
+
+        swapper_mod = types.ModuleType('MAVProxy.modules.mavproxy_swapper')
+        swapper_mod.init = swap_and_fail
+
+        with mock.patch.object(
+            mavproxy, 'import_package', side_effect=[orig_mod, swapper_mod, repl_mod]
+        ), mock.patch.object(
+            mavproxy, 'reload', side_effect=[orig_mod, swapper_mod, repl_mod]
+        ):
+            self.assertTrue(self.state.load_module('orig', quiet=True))
+            with self.assertRaisesRegex(RuntimeError, 'swapper boom'):
+                self.state.load_module('swapper', quiet=True)
+
+        self.assertEqual(len(self.state.modules), 1)
+        self.assertEqual(self.state.modules[0][0].name, 'repl')
+        self.assertIn('repl', self.state.command_map)
+        self.assertNotIn('orig', self.state.command_map)
+        self.assertIn('repl', self.state.completions)
+        self.assertNotIn('orig', self.state.completions)
+
 
 class SlipMapWaitReadyTests(unittest.TestCase):
     def _import_mp_slipmap(self):
