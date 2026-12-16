@@ -1,10 +1,12 @@
 """Failed module initialization must not leave partial registrations behind."""
 
 from contextlib import contextmanager
+import gc
 import sys
 import threading
 import types
 import unittest
+import weakref
 from types import SimpleNamespace
 from unittest import mock
 
@@ -434,6 +436,121 @@ class LoadModuleCleanupTests(unittest.TestCase):
         self.assertNotIn('orig', self.state.command_map)
         self.assertIn('repl', self.state.completions)
         self.assertNotIn('orig', self.state.completions)
+
+    def test_nested_failed_dependency_preserves_parent_commands(self):
+        class OptDepModule(mp_module.MPModule):
+            def __init__(self, mpstate):
+                super().__init__(mpstate, 'optdep', 'optdep')
+                self.add_command('optdep', self.idle_task, 'optdep cmd', ['o'])
+                mpstate.public_modules['parent'] = self
+                raise ImportError('missing optional')
+
+        class ParentModule(mp_module.MPModule):
+            def __init__(self, mpstate):
+                super().__init__(mpstate, 'parent', 'parent', public=True)
+                self.add_command('parent', self.idle_task, 'parent cmd', ['p'])
+                self.add_completion_function('(PARENT)', self.idle_task)
+                self.dep_ok = mpstate.load_module('optdep', quiet=True)
+
+        parent_mod = types.ModuleType('MAVProxy.modules.mavproxy_parent')
+        parent_mod.init = lambda mpstate: ParentModule(mpstate)
+        optdep_mod = types.ModuleType('MAVProxy.modules.mavproxy_optdep')
+        optdep_mod.init = lambda mpstate: OptDepModule(mpstate)
+
+        with mock.patch.object(
+            mavproxy, 'import_package', side_effect=[parent_mod, optdep_mod, optdep_mod]
+        ), mock.patch.object(
+            mavproxy, 'reload', side_effect=[parent_mod, optdep_mod, optdep_mod]
+        ), mock.patch('builtins.print'):
+            self.assertTrue(self.state.load_module('parent', quiet=True))
+
+        self.assertEqual(len(self.state.modules), 1)
+        parent_inst = self.state.modules[0][0]
+        self.assertFalse(parent_inst.dep_ok)
+        self.assertIs(self.state.module('parent'), parent_inst)
+        self.assertIn('parent', self.state.command_map)
+        self.assertEqual(self.state.command_map['parent'][0], parent_inst.idle_task)
+        self.assertEqual(self.state.completions['parent'], ['p'])
+        self.assertIn('(PARENT)', self.state.completion_functions)
+        self.assertNotIn('optdep', self.state.command_map)
+        self.assertNotIn('optdep', self.state.completions)
+        self.assertIsNone(getattr(self.state, '_load_module_ctx', None))
+
+    def test_swapped_module_retains_prev_ref_until_rollback_completes(self):
+        class SimpleCmdModule(mp_module.MPModule):
+            def __init__(self, mpstate, name):
+                super().__init__(mpstate, name, name)
+                self.add_command(name, self.idle_task, name + ' cmd', [name])
+
+        orig_ref = []
+
+        def init_orig(mpstate):
+            inst = mp_module.MPModule(mpstate, 'orig', 'orig')
+            orig_ref.append(weakref.ref(inst))
+            return inst
+
+        orig_mod = types.ModuleType('MAVProxy.modules.mavproxy_orig')
+        orig_mod.init = init_orig
+        repl_mod = types.ModuleType('MAVProxy.modules.mavproxy_repl')
+        repl_mod.init = lambda mpstate: SimpleCmdModule(mpstate, 'repl')
+
+        alive_during_swap = []
+
+        def swap_and_fail(mpstate):
+            mpstate.modules[:] = [
+                (m, pm) for (m, pm) in mpstate.modules if m.name != 'orig'
+            ]
+            gc.collect()
+            alive_during_swap.append(orig_ref[0]() is not None)
+            mpstate.load_module('repl', quiet=True)
+            raise RuntimeError('swapper boom')
+
+        swapper_mod = types.ModuleType('MAVProxy.modules.mavproxy_swapper')
+        swapper_mod.init = swap_and_fail
+
+        with mock.patch.object(
+            mavproxy, 'import_package', side_effect=[orig_mod, swapper_mod, repl_mod]
+        ), mock.patch.object(
+            mavproxy, 'reload', side_effect=[orig_mod, swapper_mod, repl_mod]
+        ):
+            self.assertTrue(self.state.load_module('orig', quiet=True))
+            with self.assertRaisesRegex(RuntimeError, 'swapper boom'):
+                self.state.load_module('swapper', quiet=True)
+
+        self.assertEqual(alive_during_swap, [True])
+        self.assertIn('repl', self.state.command_map)
+        self.assertNotIn('orig', self.state.command_map)
+        gc.collect()
+        self.assertIsNone(orig_ref[0]())
+
+    def test_expired_weakref_proxy_command_does_not_abort_rollback(self):
+        class _ProxyTarget:
+            def __call__(self, args):
+                pass
+
+        target = _ProxyTarget()
+        self.state.command_map['dead_proxy'] = (weakref.proxy(target), 'dead')
+        self.state.completions['dead_proxy'] = ['x']
+        self.state.command_map['live'] = (lambda args: None, 'live')
+        del target
+        gc.collect()
+
+        def fail_init(mpstate):
+            mpstate.command_map['badcmd'] = (lambda args: None, 'bad')
+            raise RuntimeError('boom')
+
+        bad_mod = types.ModuleType('MAVProxy.modules.mavproxy_badmod')
+        bad_mod.init = fail_init
+
+        with mock.patch.object(mavproxy, 'import_package', return_value=bad_mod), \
+                mock.patch.object(mavproxy, 'reload', return_value=bad_mod):
+            with self.assertRaisesRegex(RuntimeError, 'boom'):
+                self.state.load_module('badmod', quiet=True)
+
+        self.assertNotIn('badcmd', self.state.command_map)
+        self.assertNotIn('dead_proxy', self.state.command_map)
+        self.assertNotIn('dead_proxy', self.state.completions)
+        self.assertIn('live', self.state.command_map)
 
 
 class SlipMapWaitReadyTests(unittest.TestCase):
