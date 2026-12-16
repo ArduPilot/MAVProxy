@@ -342,7 +342,7 @@ class ArmModule(mp_module.MPModule):
                 if ice_enable == 1:
                     rc = self.master.messages["RC_CHANNELS"]
                     v = self.mav_param.get('ICE_START_CHAN', None)
-                    if v is None:
+                    if v is None or int(v) == 0:
                         return
                     v = getattr(rc, 'chan%u_raw' % v)
                     if v <= 1300:
