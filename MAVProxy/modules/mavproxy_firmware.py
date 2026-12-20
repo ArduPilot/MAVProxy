@@ -338,7 +338,7 @@ fw download releasetype=OFFICIAL frame=quad platform=PX4-v2
             return self.cmd_fw_manifest_help()
         else:
             print("fw: Unknown manifest option (%s)" % args[0])
-            print(fw_manifest_usage())
+            print(self.fw_manifest_usage())
 
     def manifest_parse(self, path):
         '''parse manifest at path, return JSON object'''
