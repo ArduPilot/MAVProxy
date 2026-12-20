@@ -311,7 +311,7 @@ class MtlParser(Parser):
 
         def ignore_unsupported_color_statement():
            if n > 0 and args[0] in ('spectral', 'xyz'):
-               self.ignored_directives.add('%s %s' % (directive, arg[0]))
+               self.ignored_directives.add('%s %s' % (directive, args[0]))
                return True
            return False
 
