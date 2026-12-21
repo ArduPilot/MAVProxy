@@ -18,6 +18,23 @@ from MAVProxy.modules.mavproxy_map import mp_tile
 from MAVProxy.modules.lib import mp_util
 
 font = cv2.FONT_HERSHEY_DUPLEX
+altitude_frames = ['AboveHome', 'AGL', 'AMSL']
+
+
+# Popup callbacks must stay picklable when loading another map reloads MapModule.
+def valid_altitude(value, frame):
+    '''check both fields before remembering or using an altitude'''
+    try:
+        valid = abs(float(value)) <= float(np.finfo(np.float32).max)
+    except ValueError:
+        valid = False
+    if not valid:
+        print("Bad altitude")
+        return False
+    if frame not in altitude_frames:
+        print("Bad altitude frame")
+        return False
+    return True
 
 
 def image_shape(img):

@@ -116,6 +116,8 @@ class MPSlipMapFrame(wx.Frame):
     def on_menu(self, event):
         '''handle menu selection'''
         state = self.state
+        # a combined popup holds the default items too, so keep its position for them
+        popup_latlon = state.popup_latlon
         # see if it is a popup menu
         if state.popup_objects is not None:
             for obj in state.popup_objects:
@@ -132,7 +134,8 @@ class MPSlipMapFrame(wx.Frame):
             ret = state.default_popup.popup.find_selected(event)
             if ret is not None:
                 ret.call_handler()
-                state.event_queue.put(SlipMenuEvent(state.popup_latlon, event, [], ret))
+                # The queue may pickle this item after the next selection changes handler_result.
+                state.event_queue.put(SlipMenuEvent(popup_latlon, event, [], copy.copy(ret)))
 
         # otherwise a normal menu
         ret = self.menu.find_selected(event)
