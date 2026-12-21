@@ -116,15 +116,7 @@ class MapModule(mp_module.MPModule):
         self.add_completion_function('(MAPSETTING)', self.map_settings.completion)
 
         self.default_popup = MPMenuSubMenu('Popup', items=[])
-        self.add_menu(MPMenuItem(
-            'Fly To', 'Fly To', '# guided ',
-            handler=MPMenuCallTextDropdownDialog(
-                title='Altitude', default=self.mpstate.settings.guidedalt,
-                dropdown_label='Frame',
-                dropdown_options=['AboveHome', 'AGL', 'AMSL'],
-                default_dropdown=self.settings.flytoframe,
-            )
-        ))
+        self.add_menu(MPMenuItem('Fly To', 'Fly To', '# guided ', handler=self.altitude_dialog()))
         self.add_menu(MPMenuItem(
             'Orbit Here', 'Orbit Here', '# orbit ',
             handler=MPMenuCallMultiTextDropdownDialog.from_arg_spec(
@@ -209,24 +201,47 @@ class MapModule(mp_module.MPModule):
         self.default_popup.add(menu)
         self.map.add_object(mp_slipmap.SlipDefaultPopup(self.default_popup, combine=True))
 
+    def altitude_dialog(self):
+        '''dialog asking for an altitude and frame, it shares its last values with Fly To'''
+        from MAVProxy.modules.mavproxy_map import mp_slipmap_util
+        return MPMenuCallTextDropdownDialog(
+            title='Altitude', default=self.mpstate.settings.guidedalt,
+            dropdown_label='Frame',
+            dropdown_options=mp_slipmap_util.altitude_frames,
+            default_dropdown=self.settings.flytoframe,
+            validator=mp_slipmap_util.valid_altitude,
+        )
+
     def cmd_menu_add(self, args):
         '''add to map menus'''
+        from MAVProxy.modules.mavproxy_map.mp_slipmap_util import SlipDefaultPopup
         if len(args) < 2:
             print("Usage: map menu add MenuPath command")
+            print("The command can use (LAT) and (LON) for the click position in degrees*1e7,")
+            print("and (ALT) in metres with (FRAME) to ask for an altitude and frame as Fly To does")
+            print('e.g. map menu add "ROI Here" command_int (FRAME) DO_SET_ROI_LOCATION 0 0 0 0 0 0 (LAT) (LON) (ALT)')
             return
         menupath = args[0].strip('"').split(':')
         name = menupath[-1]
         cmd = '# ' + ' '.join(args[1:])
-        self.default_popup.add_to_submenu(menupath[:-1], MPMenuItem(name, name, cmd))
-        self.map.add_object(mp_slipmap.SlipDefaultPopup(self.default_popup, combine=True))
+        handler = None
+        if '(ALT)' in cmd or '(FRAME)' in cmd:
+            if '(ALT)' not in cmd or '(FRAME)' not in cmd:
+                print("(ALT) and (FRAME) must be used together")
+                return
+            handler = self.altitude_dialog()
+        item = MPMenuItem(name, name, cmd, handler=handler)
+        # this command can use the click position and altitude dialog
+        item.expand_command = True
+        self.default_popup.add_to_submenu(menupath[:-1], item)
+        self.map.add_object(SlipDefaultPopup(self.default_popup, combine=True))
 
     def cmd_menu(self, args):
         '''control console menus'''
-        if len(args) < 2:
-            print("Usage: map menu <add>")
-            return
-        if args[0] == 'add':
+        if len(args) > 0 and args[0] == 'add':
             self.cmd_menu_add(args[1:])
+        else:
+            print("Usage: map menu <add>")
 
     def remove_menu(self, menu):
         '''add to the default popup menu'''
@@ -833,16 +848,46 @@ Usage: map circle <radius> <colour>
         idx = self.selection_index_to_idx(key, selection_index)
         self.mpstate.functions.process_stdin('wp set %u' % idx)
 
+    def expand_menu_command(self, cmd, handler_result, latlon):
+        '''fill in the click position, altitude and frame of a menu command, returns None on failure'''
+        if '(LAT)' in cmd or '(LON)' in cmd:
+            if latlon is None:
+                latlon = self.mpstate.click_location
+            if latlon is None:
+                print("No map click position available")
+                return None
+            cmd = cmd.replace('(LAT)', str(int(latlon[0]*1.0e7))).replace('(LON)', str(int(latlon[1]*1.0e7)))
+        if '(ALT)' in cmd:
+            from MAVProxy.modules.mavproxy_map import mp_slipmap_util
+            result = handler_result.split()
+            if len(result) != 2:
+                print("Bad altitude")
+                return None
+            if not mp_slipmap_util.valid_altitude(*result):
+                return None
+            altitude = self.height_convert_from_units(float(result[0]))
+            frame = result[1]
+            cmd = cmd.replace('(ALT)', str(altitude)).replace('(FRAME)', str(self.flyto_frame(frame)))
+            # Queue the setting with the command so earlier commands keep their frame.
+            cmd = 'set flytoframe %s; %s' % (frame, cmd)
+        return cmd
+
     def handle_menu_event(self, obj):
         '''handle a popup menu event from the map'''
         menuitem = obj.menuitem
         if menuitem.returnkey.startswith('# '):
             cmd = menuitem.returnkey[2:]
+            handler_result = None
             if menuitem.handler is not None:
-                if menuitem.handler_result is None:
+                handler_result = menuitem.handler_result
+                if handler_result is None:
                     return
-                cmd += menuitem.handler_result
-            self.mpstate.functions.process_stdin(cmd)
+            if getattr(menuitem, 'expand_command', False):
+                cmd = self.expand_menu_command(cmd, handler_result, obj.latlon)
+            elif handler_result is not None:
+                cmd += handler_result
+            if cmd is not None:
+                self.mpstate.functions.process_stdin(cmd)
         elif menuitem.returnkey == 'popupRallyRemove':
             self.remove_rally(obj.selected[0].objkey)
         elif menuitem.returnkey == 'popupRallyMove':
