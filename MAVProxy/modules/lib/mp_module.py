@@ -250,11 +250,13 @@ class MPModule(object):
         '''return a frame string and unit'''
         return "%s %s" % (self.settings.height_unit, self.settings.flytoframe)
 
-    def flyto_frame(self):
-        '''return mavlink frame flyto frame setting'''
-        if self.settings.flytoframe == "AGL":
+    def flyto_frame(self, frame=None):
+        '''return the MAVLink frame for a selection or the current Fly To setting'''
+        if frame is None:
+            frame = self.settings.flytoframe
+        if frame == "AGL":
             return mavutil.mavlink.MAV_FRAME_GLOBAL_TERRAIN_ALT
-        if self.settings.flytoframe == "AMSL":
+        if frame == "AMSL":
             return mavutil.mavlink.MAV_FRAME_GLOBAL
         return mavutil.mavlink.MAV_FRAME_GLOBAL_RELATIVE_ALT
 
