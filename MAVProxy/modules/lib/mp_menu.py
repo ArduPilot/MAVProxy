@@ -399,12 +399,13 @@ class MPMenuCallTextDropdownDialog(object):
     def __init__(self, title='Enter Value', default='',
                  dropdown_options=None,
                  dropdown_label='Select option',
-                 default_dropdown=None):
+                 default_dropdown=None, validator=None):
         self.title = title
         self.default = default
         self.default_dropdown = default_dropdown
         self.dropdown_options = dropdown_options or []
         self.dropdown_label = dropdown_label
+        self.validator = validator
 
     def call(self):
         '''show a value dialog with dropdown'''
@@ -464,6 +465,9 @@ class MPMenuCallTextDropdownDialog(object):
         text_value = text_ctrl.GetValue()
         dropdown_index = dropdown_ctrl.GetSelection()
         dropdown_value = self.dropdown_options[dropdown_index] if dropdown_index != -1 and self.dropdown_options else ""
+
+        if self.validator is not None and not self.validator(text_value, dropdown_value):
+            return None
 
         last_dropdown_selection[self.title] = dropdown_index
         last_value_selection[self.title] = text_value
