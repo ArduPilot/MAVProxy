@@ -179,7 +179,8 @@ class KMLRead():
             if line_style is None:
                 continue
             colour = find_tag_recursive(line_style, 'color')
-            g = re.match("(?P<alpha>..)(?P<r>..)(?P<g>..)(?P<b>..)", colour.text)
+            # KML colours are written aabbggrr
+            g = re.match("(?P<alpha>..)(?P<b>..)(?P<g>..)(?P<r>..)", colour.text)
             if g is None:
                 continue
             style.line_colour = (
