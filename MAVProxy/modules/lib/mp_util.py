@@ -49,9 +49,13 @@ radius_of_earth = 6378100.0 # in meters
 
 def wrap_360(angle):
     '''wrap an angle to 0..360 degrees'''
-    if angle < 0:
-        return 360.0 - math.fmod(abs(angle),360)
-    return math.fmod(angle, 360.0)
+    a = math.fmod(angle, 360.0)
+    if a < 0:
+        a += 360.0
+    # a tiny negative angle such as -1e-14 rounds up to 360 above
+    if a >= 360.0:
+        a -= 360.0
+    return a
 
 def wrap_180(angle):
     '''wrap an angle to -180..180 degrees'''
