@@ -21,8 +21,9 @@ from MAVProxy.modules.lib import mp_util
 from MAVProxy.modules.mavproxy_misseditor import get_mission_for_map
 from MAVProxy.modules.mavproxy_map3d.map3d import (
     Map3D, MissionItem, MISSION_LABEL_SIZE, MISSION_LABEL_SIZES,
-    MISSION_STYLES, TRAIL_LENGTH, RIBBON_WIDTH, missing_packages,
-    missing_packages_message)
+    MISSION_STYLES, TRAIL_LENGTH, RIBBON_WIDTH, VOLUME_OPACITY,
+    missing_packages, missing_packages_message)
+from MAVProxy.modules.mavproxy_map3d import volumes as flight_volumes
 
 # fence colours as the 2D map's PolyFence layer uses them (RGB)
 FENCE_INCLUSION_RGB = (0, 255, 0)
@@ -77,6 +78,11 @@ def make_settings():
         ('trailribbon', bool, False),
         mp_settings.MPSetting('ribbonwidth', float, RIBBON_WIDTH,
                               label='Ribbon width (m)', range=(0.1, 1000.0)),
+        # how flight volumes are drawn, such as the polygons loaded with
+        # "kml load" which say how high they go, after "kml set volumes 1"
+        mp_settings.MPSetting('volumeopacity', float, VOLUME_OPACITY,
+                              range=(0.05, 1.0)),
+        ('volumelabels', bool, True),
     ])
 
 
@@ -120,6 +126,9 @@ class Map3DModule(mp_module.MPModule):
         self.icon_type = None
         self.follow = True
         self.kml_change_state = None
+        # flight volumes: the polygons the kmlread module has which say
+        # how high they go
+        self.volumes = []
         self.terrain_lock = threading.Lock()
         self.terrain_lookups = queue.Queue()
         self.terrain_requested = set()
@@ -164,8 +173,17 @@ class Map3DModule(mp_module.MPModule):
                 # the path flown is only worked out while it is drawn
                 self.send_mission()
                 self.send_render_settings()
+                # redrawing the volumes takes a moment: only for their own
+                if args[1:2] in (['volumeopacity'], ['volumelabels']):
+                    self.send_volumes()
         else:
             print("unknown map3d command: %s" % cmd)
+
+    def send_volumes(self):
+        if self.map is None:
+            return
+        self.map.set_volumes(self.volumes, self.map3d_settings.volumeopacity,
+                             self.map3d_settings.volumelabels)
 
     def start_map(self):
         if self.map is not None and self.map.is_alive():
@@ -801,13 +819,18 @@ class Map3DModule(mp_module.MPModule):
         return (id(kml_mod), getattr(kml_mod, 'last_change', 0))
 
     def send_kml(self, kml_mod=None):
-        '''Mirror the visible KML polylines, using their 2D map colours.'''
+        '''Mirror the visible KML polylines, using their 2D map colours.
+        A polygon the kmlread module says is a volume is drawn as one up to
+        its ceiling instead, coloured for the 3D view'''
         if self.map is None:
             return
         if kml_mod is None:
             kml_mod = self.module('kmlread')
         features = []
+        polygons = []
         if kml_mod is not None:
+            volume_ceiling = getattr(kml_mod, 'volume_ceiling',
+                                     lambda obj: None)
             for layer, objects in kml_mod.map_objects.items():
                 for key, obj in objects.items():
                     points = getattr(obj, 'points', None)
@@ -820,12 +843,23 @@ class Map3DModule(mp_module.MPModule):
                         continue
                     if len(points) < 2:
                         continue
+                    ceiling = volume_ceiling(obj)
+                    if ceiling is not None and len(points) >= 3:
+                        polygons.append(("%s:%s" % (layer, key),
+                                         getattr(obj, 'kml_name', key),
+                                         getattr(obj, 'kml_folders', ()),
+                                         points, ceiling))
+                        continue
                     rgb = rgb_to_vtk(getattr(obj, 'colour', (255, 0, 255)))
                     width = max(1.0, float(getattr(obj, 'linewidth', 2.0)))
                     features.append(("%s:%s" % (layer, key), points,
                                      rgb, width))
         features.sort(key=lambda feature: feature[0])
+        polygons.sort(key=lambda polygon: polygon[0])
+        self.volumes = flight_volumes.make_volumes(
+            [polygon[1:] for polygon in polygons])
         self.map.set_kml(features)
+        self.send_volumes()
         self.kml_change_state = self._kml_state(kml_mod)
 
     def idle_task(self):
