@@ -782,6 +782,14 @@ class ConsoleModule(mp_module.MPModule):
                 self.nav_setpoint_senders.add(sender)
             new_sender = sender in self.nav_setpoint_senders
 
+            if new_sender and self.is_mavlink1_frame(msg):
+                # a MAVLink 1 frame has no room for the setpoint fields, so
+                # its zero flags say nothing (the vehicle may be sending on
+                # a MAVLink 1 and a MAVLink 2 link at once).  Leave AltError,
+                # AspdError and the setpoints as the last MAVLink 2 frame
+                # left them
+                return
+
             if new_sender and not (flags & mavutil.mavlink.NAV_CONTROLLER_SETPOINT_FLAGS_NAV_ALT_VALID):
                 # no altitude setpoint, so alt_error means nothing
                 alt_error = "--"
@@ -818,6 +826,13 @@ class ConsoleModule(mp_module.MPModule):
                 for name in 'NavHdg', 'NavCrs', 'NavAlt', 'NavSpd':
                     self.console.set_status(name, '', row=4)
                 self.nav_setpoint_row_shown = False
+
+    @staticmethod
+    def is_mavlink1_frame(msg):
+        '''true if msg arrived in a MAVLink 1 frame, which carries no
+        extension fields'''
+        buf = msg.get_msgbuf()
+        return bool(buf) and buf[0] == mavutil.mavlink.PROTOCOL_MARKER_V1
 
     def show_nav_setpoints(self, msg, flags):
             '''show NAV_CONTROLLER_OUTPUT's setpoint fields; "--" where not valid'''
