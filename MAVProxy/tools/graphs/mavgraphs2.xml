@@ -252,11 +252,6 @@
   <expression>0.25*(SERVO_OUTPUT_RAW.servo5_raw+SERVO_OUTPUT_RAW.servo6_raw+SERVO_OUTPUT_RAW.servo9_raw+SERVO_OUTPUT_RAW.servo10_raw) 0.25*(SERVO_OUTPUT_RAW.servo7_raw+SERVO_OUTPUT_RAW.servo8_raw+SERVO_OUTPUT_RAW.servo11_raw+SERVO_OUTPUT_RAW.servo12_raw)</expression>
  </graph>
 
- <graph name='OBC/Link Status'>
-  <description></description>
-  <expression>link_up(GPS_RAW_INT,0) link_up(GPS_RAW_INT,1) link_up(GPS_RAW_INT,2) link_up(GPS_RAW_INT,3) GLOBAL_POSITION_INT.relative_alt*0.001:2</expression>
- </graph>
-
  <graph name='Link/Heartbeat-outages'>
   <description></description>
   <expression>diff(HEARTBEAT._timestamp,"t")</expression>
@@ -347,16 +342,10 @@
   <expression>GPS.Spd*sin(radians(GPS.GCrs)) NKF1.VE GPS.Spd*cos(radians(GPS.GCrs)) NKF1.VN</expression>
  </graph>
 
- <graph name='Flow/Flow vel vs EKF'>
-  <description></description>
-  <expression>NKF1[0].VN NKF1[0].VE flow_vel_ef(OF,RFND,ATT).x flow_vel_ef(OF,RFND,ATT).y</expression>
-  <expression>NKF1.VN NKF1.VE flow_vel_ef(OF,RFND,ATT).x flow_vel_ef(OF,RFND,ATT).y</expression>
- </graph>
-
  <graph name='Flow/GPS vel body'>
   <description></description>
-  <expression>gps_vel_body(GPS,ATT).x (OF.flowY-OF.bodyY)*RFND.Dist1 gps_vel_body(GPS,ATT).y (OF.flowX-OF.bodyX)*RFND.Dist1*-1</expression>
-  <expression>gps_vel_body(GPS,ATT).x (OF.flowY-OF.bodyY)*RFND[0].Dist gps_vel_body(GPS,ATT).y (OF.flowX-OF.bodyX)*RFND[0].Dist*-1</expression>
+  <expression>GPS.Spd*cos(radians(GPS.GCrs-ATT.Yaw)) (OF.flowY-OF.bodyY)*RFND.Dist1 GPS.Spd*sin(radians(GPS.GCrs-ATT.Yaw)) (OF.flowX-OF.bodyX)*RFND.Dist1*-1</expression>
+  <expression>GPS.Spd*cos(radians(GPS.GCrs-ATT.Yaw)) (OF.flowY-OF.bodyY)*RFND[0].Dist GPS.Spd*sin(radians(GPS.GCrs-ATT.Yaw)) (OF.flowX-OF.bodyX)*RFND[0].Dist*-1</expression>
  </graph>
 
  <graph name='Quadplane/PID Tuning/Pitch/PIQP'>
