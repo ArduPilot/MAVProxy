@@ -340,6 +340,10 @@ class TerrainManager:
         self.shading = shading
         self.wireframe = wireframe
         self.mesh_revision = 0
+        # the tiles finest first, as height_at() looks through them, and the
+        # mesh_revision they are for: sorting them for each of the many
+        # heights a draped line asks for was most of its time
+        self.tiles_by_detail = ([], None)
         self.g = GlobalGeodetic(True)
         self.tiles = {}                 # (z,x,y) -> Tile
         self.inflight = set()           # jobs queued/running
@@ -412,7 +416,12 @@ class TerrainManager:
         if lon == -180.0:
             # the antimeridian is either tile's edge; 180 is the one tiles have
             lon = 180.0
-        for key, tile in sorted(self.tiles.items(), reverse=True):
+        (tiles, revision) = self.tiles_by_detail
+        if revision != self.mesh_revision:
+            tiles = [tile for (_, tile) in
+                     sorted(self.tiles.items(), reverse=True)]
+            self.tiles_by_detail = (tiles, self.mesh_revision)
+        for tile in tiles:
             west, south, east, north = tile.bbox
             if not (west <= lon <= east and south <= lat <= north):
                 continue
