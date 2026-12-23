@@ -37,6 +37,9 @@ TRAIL_LENGTH = 240.0
 # full ribbon wingspan in metres
 RIBBON_WIDTH = 3.0
 
+# how see-through the walls and tops of flight volumes are drawn
+VOLUME_OPACITY = 0.25
+
 # how big a mission item's label is drawn, in points on the screen, and the
 # sizes worth asking for: too small to read through to filling the view
 MISSION_LABEL_SIZE = 14
@@ -162,6 +165,11 @@ class Map3D:
 
     def set_rally(self, pts):
         self._put(('rally', list(pts)))
+
+    def set_volumes(self, volumes, opacity, labels=True):
+        '''volumes: Volumes from mavproxy_map3d.volumes, drawn opacity
+        see-through, and named where labels is True'''
+        self._put(('volumes', list(volumes), float(opacity), bool(labels)))
 
     def set_follow(self, enable):
         self._put(('follow', bool(enable)))

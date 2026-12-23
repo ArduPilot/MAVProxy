@@ -17,15 +17,34 @@ from MAVProxy.modules.mavproxy_map3d.terrain import (
     TerrainManager, R, TILE_DOWNLOAD_THREADS, wrap_longitude)
 from MAVProxy.modules.mavproxy_map3d.elements import ElementManager
 from MAVProxy.modules.mavproxy_map3d.map3d import (
-    MISSION_LABEL_SIZE, MISSION_STYLES, TRAIL_LENGTH, RIBBON_WIDTH)
+    MISSION_LABEL_SIZE, MISSION_STYLES, TRAIL_LENGTH, RIBBON_WIDTH,
+    VOLUME_OPACITY)
 
 import vtk
 
 KML_REFRESH_DELAY = 0.5
+# see-through layers VTK sorts, front to back, so that surfaces seen through
+# one another are drawn in the right order
+DEPTH_PEELS = 8
 # while the camera moves, terrain results get this many seconds of each timer
 # tick, until this long after the last wheel event
 INTERACTION_BUDGET = 0.008
 INTERACTION_HOLD = 0.3
+# a volume or KML line refresh due waits for the camera to stop, but no
+# longer than this
+REFRESH_HOLD_MAX = 2.0
+
+
+def refresh_ready(due, interacting):
+    '''whether a refresh of the volumes or KML lines due then is to be done
+    now.  It can take a while, so waits while the camera moves, for a
+    while'''
+    if due is None:
+        return False
+    now = time.monotonic()
+    if interacting:
+        return now >= due + REFRESH_HOLD_MAX
+    return now >= due
 
 
 class RenderSettingsDialog(wx.Dialog):
@@ -120,6 +139,11 @@ class Map3DFrame(wx.Frame):
         self.terrain_shading = bool(state.terrain_shading)
         self.terrain_wireframe = bool(state.terrain_wireframe)
         self.saved_map_view = None
+        # the flight volumes from a KML file
+        self.volumes = []
+        self.volume_opacity = VOLUME_OPACITY
+        self.volume_labels = True
+        self.volume_refresh_due = None
 
         self.widget = wxVTKRenderWindowInteractor(self, -1)
         self.widget.Enable(1)
@@ -129,6 +153,16 @@ class Map3DFrame(wx.Frame):
         self.ren = vtk.vtkRenderer()
         self.ren.SetBackground(0.45, 0.62, 0.85)
         self.widget.GetRenderWindow().AddRenderer(self.ren)
+        # the flight volumes are seen through, and through one another.
+        # Depth peeling draws nothing see-through at all with multisampling
+        # on some renderers, such as Mesa's llvmpipe, so FXAA smooths the
+        # edges instead
+        self.widget.GetRenderWindow().SetAlphaBitPlanes(1)
+        self.widget.GetRenderWindow().SetMultiSamples(0)
+        self.ren.SetUseFXAA(True)
+        self.ren.SetUseDepthPeeling(True)
+        self.ren.SetMaximumNumberOfPeels(DEPTH_PEELS)
+        self.ren.SetOcclusionRatio(0.0)
         self.status_actor = vtk.vtkTextActor()
         self.status_actor.SetInput("Waiting for vehicle position...")
         self.status_actor.SetPosition(20, 20)
@@ -241,7 +275,11 @@ class Map3DFrame(wx.Frame):
         if self.vehicle_type is not None:
             self.elements.set_vehicle_type(self.vehicle_type)
         self.elements.set_terrain_height(self.terrain.height_at)
+        self.elements.set_terrain_floor(self.terrain.lowest_height)
         self.elements.set_home(amsl_ref)
+        self.elements.set_volumes(self.volumes, self.volume_opacity,
+                                  self.volume_labels)
+        self.update_overlays()
         self.elements.set_kml(self.kml_features, self.terrain.height_at,
                               refresh=False)
         self.overlay_mesh_revision = self.terrain.mesh_revision
@@ -310,11 +348,38 @@ class Map3DFrame(wx.Frame):
             # it may send the mission again rather than just take this
             self.state.event_queue.put(('mission_style', self.mission_style))
 
+    def set_volumes(self, volumes, opacity, labels):
+        self.volumes = list(volumes)
+        self.volume_opacity = opacity
+        self.volume_labels = labels
+        if self.elements is not None:
+            self.elements.set_volumes(self.volumes, self.volume_opacity,
+                                      self.volume_labels)
+            self.update_overlays()
+            self.render()
+
+    def update_overlays(self):
+        '''tell the terrain the tops of the volumes whose ceilings are above
+        it, which it draws over itself.  Returns whether they changed'''
+        return self.terrain.set_overlays(self.elements.volume_overlays())
+
+    def schedule_volume_refresh(self):
+        if self.elements is None or not self.volumes:
+            self.volume_refresh_due = None
+            return
+        # put off no further while terrain keeps arriving, so the volumes
+        # catch up with it at least every KML_REFRESH_DELAY
+        if self.volume_refresh_due is None:
+            self.volume_refresh_due = time.monotonic() + KML_REFRESH_DELAY
+
     def schedule_kml_refresh(self):
         if self.elements is None or not self.kml_features:
             self.kml_refresh_due = None
             return
-        self.kml_refresh_due = time.monotonic() + KML_REFRESH_DELAY
+        # put off no further while terrain keeps arriving, so the lines
+        # catch up with it at least every KML_REFRESH_DELAY
+        if self.kml_refresh_due is None:
+            self.kml_refresh_due = time.monotonic() + KML_REFRESH_DELAY
 
     def render_settings(self):
         return (self.terrain_brightness, self.terrain_shading,
@@ -495,6 +560,9 @@ class Map3DFrame(wx.Frame):
                                               self.ribbon_width)
                 self.render()
             return
+        if kind == 'volumes':
+            self.set_volumes(msg[1], msg[2], msg[3])
+            return
         if kind == 'kml':
             self.kml_features = list(msg[1])
             if self.elements is not None:
@@ -561,7 +629,10 @@ class Map3DFrame(wx.Frame):
             if self.terrain.mesh_revision != self.overlay_mesh_revision:
                 self.overlay_mesh_revision = self.terrain.mesh_revision
                 self.elements.refresh_fence(self.terrain.height_at)
+                # the lines' heights are of the terrain as it was
+                self.elements.forget_kml_heights()
                 self.schedule_kml_refresh()
+                self.schedule_volume_refresh()
                 drained = True
             if terrain_changed:
                 vehicle_enu = self.elements.refresh_vehicle()
@@ -571,10 +642,13 @@ class Map3DFrame(wx.Frame):
                     self.ren.RemoveViewProp(self.status_actor)
                     self.status_actor = None
                 drained = True
-            if (self.kml_refresh_due is not None and
-                    time.monotonic() >= self.kml_refresh_due):
+            if refresh_ready(self.kml_refresh_due, interacting):
                 self.kml_refresh_due = None
                 self.elements.refresh_kml(self.terrain.height_at)
+                drained = True
+            if refresh_ready(self.volume_refresh_due, interacting):
+                self.volume_refresh_due = None
+                self.elements.refresh_volumes(self.terrain.height_at)
                 drained = True
         if drained:
             self.render()

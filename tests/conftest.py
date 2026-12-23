@@ -62,6 +62,14 @@ class Terrain(object):
     def update(self, camera):
         pass
 
+    def lowest_height(self, south, west, north, east):
+        return None
+
+    def set_overlays(self, overlays):
+        changed = overlays != getattr(self, 'overlays', [])
+        self.overlays = overlays
+        return changed
+
 
 @pytest.fixture
 def map3d_frame(monkeypatch):
@@ -122,6 +130,10 @@ def map3d_frame(monkeypatch):
         frame.trail_length = TRAIL_LENGTH
         frame.trail_ribbon = False
         frame.ribbon_width = RIBBON_WIDTH
+        frame.volumes = []
+        frame.volume_opacity = 0.25
+        frame.volume_labels = True
+        frame.volume_refresh_due = None
         frame.labels_check = Widget(frame.mission_labelled)
         frame.style_choice = Widget(frame.mission_style)
         frame.follow_button = Widget(frame.follow)
@@ -146,6 +158,7 @@ def map3d_module():
         module.mpstate = SimpleNamespace(module=lambda name: None,
                                          mav_param={})
         module.kml_change_state = None
+        module.volumes = []
         module.terrain_resolved = False
         module.ground_heading_changed = False
         module.reset_flown_track()

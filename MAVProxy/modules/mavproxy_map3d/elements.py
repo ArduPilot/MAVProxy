@@ -5,6 +5,7 @@ to the same local ENU frame used by the terrain (origin lat0,lon0, up = AMSL *
 zexag).
 '''
 
+import functools
 import math
 import time
 
@@ -13,8 +14,9 @@ import vtk
 from MAVProxy.modules.lib import mp_util
 from MAVProxy.modules.mavproxy_map3d.map3d import (
     MissionItem, MISSION_LABEL_SIZE, MISSION_LABEL_SIZES, MISSION_STYLES,
-    TRAIL_LENGTH, RIBBON_WIDTH)
-from MAVProxy.modules.mavproxy_map3d.terrain import enu, R, wrap_longitude
+    TRAIL_LENGTH, RIBBON_WIDTH, VOLUME_OPACITY)
+from MAVProxy.modules.mavproxy_map3d.terrain import (
+    enu, R, wrap_longitude, loop_triangles)
 
 # MAV_FRAME altitude conventions
 FRAME_GLOBAL = (0, 5)            # AMSL
@@ -25,6 +27,15 @@ FENCE_SAMPLE_SPACING = 20.0
 FENCE_MAX_SAMPLES_PER_EDGE = 1000
 FENCE_CIRCLE_SEGMENTS = 64
 MISSION_CIRCLE_SEGMENTS = 64
+# how far below the lowest terrain under a flight volume its walls start, so
+# that the ground hides their foot.  Where no terrain is loaded under it yet,
+# they start this far below home instead
+VOLUME_FLOOR_MARGIN = 20.0
+VOLUME_FLOOR_FALLBACK = 500.0
+# metres between the terrain heights the top of a volume above the terrain
+# is drawn through: an operating area runs for tens of kilometres, and the
+# terrain mesh has no detail finer than this
+VOLUME_SAMPLE_SPACING = 50.0
 # roughly how many direction-of-travel arrows to spread along the mission,
 # and how many pixels each should take up on the screen
 MISSION_ARROW_COUNT = 60
@@ -242,6 +253,146 @@ def _polyline(points_enu, colour, width, dashed=False):
     if dashed:
         actor.GetProperty().SetLineStipplePattern(0xF0F0)
     return actor
+
+
+def _label_point(ring):
+    '''the label point of a ring, worked out once for each ring, as for a
+    detailed concave one it takes a while'''
+    return _ring_label_point(tuple((lat, lon) for (lat, lon) in ring))
+
+
+# the most latitudes a label is looked for along
+LABEL_LATITUDES = 64
+
+
+@functools.lru_cache(maxsize=256)
+def _ring_label_point(ring):
+    '''(lat, lon) for a volume's label: the mean of its corners, or where
+    that is outside it or on its edge, as it can be for a concave one, the
+    middle of the widest stretch of it along a latitude midway between
+    two of its corners', which no corner can lie on.  Longitudes are
+    unwrapped, so a ring across the antimeridian is not averaged to the far
+    side of the world'''
+    lons = _unwrapped_longitudes(ring)
+    lats = [p[0] for p in ring]
+    lat = sum(lats) / len(lats)
+    lon = sum(lons) / len(lons)
+    crossings = _crossings(lats, lons, lat)
+    inside = (sum(1 for x in crossings if x < lon) % 2 == 1 and
+              not _on_edge(lats, lons, lat, lon))
+    if not inside:
+        levels = sorted(set(lats))
+        pairs = list(zip(levels, levels[1:]))
+        if len(pairs) > LABEL_LATITUDES:
+            # a detailed ring: some of them, spread over it
+            step = len(pairs) / float(LABEL_LATITUDES)
+            pairs = [pairs[int(i * step)] for i in range(LABEL_LATITUDES)]
+        best = None
+        for (low, high) in pairs:
+            middle = 0.5 * (low + high)
+            crossings = _crossings(lats, lons, middle)
+            for (west, east) in zip(crossings[0::2], crossings[1::2]):
+                # the widest, and of those the nearest the mean
+                rank = (east - west, -abs(middle - lat))
+                if best is None or rank > best[0]:
+                    best = (rank, middle, 0.5 * (west + east))
+        if best is not None:
+            (_, lat, lon) = best
+    return (lat, (lon + 180.0) % 360.0 - 180.0)
+
+
+def _crossings(lats, lons, lat):
+    '''the longitudes, in order, where a ring's edges cross a latitude'''
+    crossings = []
+    for i in range(len(lats)):
+        (a_lat, a_lon) = (lats[i - 1], lons[i - 1])
+        (b_lat, b_lon) = (lats[i], lons[i])
+        if (a_lat > lat) != (b_lat > lat):
+            crossings.append(a_lon + (lat - a_lat) * (b_lon - a_lon) /
+                             (b_lat - a_lat))
+    return sorted(crossings)
+
+
+# about 0.1 mm
+EDGE_TOLERANCE = 1e-9
+
+
+def _on_edge(lats, lons, lat, lon):
+    '''whether (lat, lon) lies on an edge of the ring of corners given, as
+    the mean of an L's corners can lie on its inner corner'''
+    for i in range(len(lats)):
+        (a_lat, a_lon) = (lats[i - 1], lons[i - 1])
+        (b_lat, b_lon) = (lats[i], lons[i])
+        cross = ((b_lat - a_lat) * (lon - a_lon) -
+                 (b_lon - a_lon) * (lat - a_lat))
+        size = math.hypot(b_lat - a_lat, b_lon - a_lon)
+        # within EDGE_TOLERANCE degrees, as the mean of the corners can be
+        # rounded to just past an inner corner
+        tol = EDGE_TOLERANCE
+        if (abs(cross) <= tol * size and
+                min(a_lat, b_lat) - tol <= lat <= max(a_lat, b_lat) + tol and
+                min(a_lon, b_lon) - tol <= lon <= max(a_lon, b_lon) + tol):
+            return True
+    return False
+
+
+def _unwrapped_longitudes(ring):
+    '''a ring's longitudes, each taken the short way round from the one
+    before, so one across the antimeridian runs on past 180 rather than
+    jumping back'''
+    lons = []
+    for (_, lon) in ring:
+        if lons:
+            lon = lons[-1] + (lon - lons[-1] + 180.0) % 360.0 - 180.0
+        lons.append(lon)
+    return lons
+
+
+def _translucent(poly, colour, opacity):
+    mapper = vtk.vtkPolyDataMapper()
+    mapper.SetInputData(poly)
+    mapper.ScalarVisibilityOff()
+    actor = vtk.vtkActor()
+    actor.SetMapper(mapper)
+    prop = actor.GetProperty()
+    prop.SetColor(*colour)
+    prop.SetOpacity(opacity)
+    prop.SetAmbient(0.6)
+    prop.SetDiffuse(0.4)
+    prop.SetSpecular(0.0)
+    prop.BackfaceCullingOff()
+    return actor
+
+
+def _wall(bottom, top, colour, opacity):
+    '''a see-through curtain between two east/north/up lines of the same
+    length, each running round the volume and back to where it started'''
+    points = vtk.vtkPoints()
+    for (b, t) in zip(bottom, top):
+        points.InsertNextPoint(*b)
+        points.InsertNextPoint(*t)
+    quads = vtk.vtkCellArray()
+    for i in range(len(bottom) - 1):
+        quads.InsertNextCell(4, [2 * i, 2 * i + 2, 2 * i + 3, 2 * i + 1])
+    poly = vtk.vtkPolyData()
+    poly.SetPoints(points)
+    poly.SetPolys(quads)
+    return _translucent(poly, colour, opacity)
+
+
+def _lid(points_enu, colour, opacity):
+    '''a see-through flat top over a polygon, which may be concave'''
+    height = points_enu[0][2]
+    points = vtk.vtkPoints()
+    cells = vtk.vtkCellArray()
+    for triangle in loop_triangles([p[:2] for p in points_enu]):
+        cells.InsertNextCell(3)
+        for (e, n) in triangle:
+            cells.InsertCellPoint(points.InsertNextPoint(e, n, height))
+    poly = vtk.vtkPolyData()
+    poly.SetPoints(points)
+    poly.SetPolys(cells)
+    return _translucent(poly, colour, opacity)
 
 
 def _circle(cx, cy, radius, segments=20):
@@ -524,12 +675,16 @@ class ElementManager:
         self.vehicle_visible = True
         self.vehicle_type = DEFAULT_VEHICLE_TYPE
         self.terrain_height = None
+        self.terrain_floor = None
         self.fence = []
         self.rally = []
         self.fence_geometry = None
         self.kml_features = []
         self.kml_geometry = None
         self.kml_height_cache = {}
+        self.volumes = []
+        self.volume_opacity = VOLUME_OPACITY
+        self.volume_labels = True
         self.mission_line = []
         self.mission_rings = []
         self.mission_markers = []
@@ -561,16 +716,27 @@ class ElementManager:
         self.actors[key] = actors
 
     def set_home(self, amsl):
+        moved = amsl != self.home_amsl
         self.home_amsl = amsl
         if self.fence:
             self.refresh_fence()
         if self.rally:
             self.refresh_rally()
-        if self.kml_features:
+        if self.kml_features and moved:
+            # nor the lines, which are looked up again as the terrain
+            # changes, on the timer
             self.refresh_kml()
+        if self.volumes and moved:
+            # built afresh only when home moves: there are many of them
+            self.refresh_volumes()
 
     def set_terrain_height(self, terrain_height):
         self.terrain_height = terrain_height
+
+    def set_terrain_floor(self, terrain_floor):
+        '''terrain_floor(south, west, north, east) returns the lowest
+        rendered world Z under a lat/lon box, or None where none is loaded'''
+        self.terrain_floor = terrain_floor
 
     def set_vehicle_visible(self, visible):
         self.vehicle_visible = bool(visible)
@@ -927,7 +1093,7 @@ class ElementManager:
                                   entry_amsl + (amsl - entry_amsl) * i / last))
         return (ring[-1], amsl)
 
-    def _terrain_samples(self, points, closed):
+    def _terrain_samples(self, points, closed, spacing=FENCE_SAMPLE_SPACING):
         '''Densify a lat/lon polyline so it follows terrain between vertices.'''
         points = list(points)
         if closed and len(points) > 2 and points[0] == points[-1]:
@@ -941,7 +1107,7 @@ class ElementManager:
             e1, n1, _ = enu(lat1, lon1, 0.0, self.lat0, self.lon0)
             e2, n2, _ = enu(lat2, lon2, 0.0, self.lat0, self.lon0)
             distance = math.hypot(e2 - e1, n2 - n1)
-            count = max(1, int(math.ceil(distance / FENCE_SAMPLE_SPACING)))
+            count = max(1, int(math.ceil(distance / spacing)))
             count = min(count, FENCE_MAX_SAMPLES_PER_EDGE)
             for j in range(count):
                 t = float(j) / count
@@ -1022,6 +1188,11 @@ class ElementManager:
                   for _key, line, colour, width in geometry]
         self._replace('kml', actors)
 
+    def forget_kml_heights(self):
+        '''the terrain changed: the next refresh looks the lines' heights up
+        again'''
+        self.kml_height_cache = {}
+
     def set_kml(self, features, terrain_height=None, refresh=True):
         '''features: visible (key, [(lat,lon)], RGB colour, line width).'''
         self.kml_features = list(features)
@@ -1034,6 +1205,104 @@ class ElementManager:
             self._replace('kml', [])
         elif refresh:
             self.refresh_kml()
+
+    def set_volumes(self, volumes, opacity=VOLUME_OPACITY, labels=True):
+        '''volumes: mavproxy_map3d.volumes Volumes'''
+        self.volumes = list(volumes)
+        self.volume_opacity = min(1.0, max(0.0, float(opacity)))
+        self.volume_labels = bool(labels)
+        self.refresh_volumes()
+
+    def _ground(self, lat, lon):
+        '''the rendered world Z of the terrain, or home's where there is
+        none loaded'''
+        if self.terrain_height is not None:
+            ground = self.terrain_height(lat, lon)
+            if ground is not None:
+                return ground
+        return self.home_amsl * self.zexag
+
+    def _volume_floor(self, ring):
+        '''the world Z a volume's walls start at, below the ground under it'''
+        lats = [lat for (lat, _) in ring]
+        lons = _unwrapped_longitudes(ring)
+        (south, north) = (min(lats), max(lats))
+        (west, east) = (min(lons), max(lons))
+        if west < -180.0:
+            (west, east) = (west + 360.0, east + 360.0)
+        # a ring across the antimeridian is looked under either side of it
+        if east > 180.0:
+            boxes = [(west, 180.0), (-180.0, east - 360.0)]
+        else:
+            boxes = [(west, east)]
+        if self.terrain_floor is not None:
+            floors = [self.terrain_floor(south, w, north, e)
+                      for (w, e) in boxes]
+            floors = [f for f in floors if f is not None]
+            if floors:
+                return min(floors) - VOLUME_FLOOR_MARGIN * self.zexag
+        return (self.home_amsl - VOLUME_FLOOR_FALLBACK) * self.zexag
+
+    def _volume_nearby(self, ring):
+        '''whether a volume is near enough to be drawn round the origin.  One
+        across the meridian opposite would be spread round the whole world,
+        and one much further than a quarter of the way round is no use'''
+        lons = _unwrapped_longitudes(ring)
+        middle = 0.5 * (min(lons) + max(lons))
+        return abs((middle - self.lon0 + 180.0) % 360.0 - 180.0) < 90.0
+
+    def volume_overlays(self):
+        '''(key, agl, loop, rgb, opacity) for the top of each volume whose
+        ceiling is above the terrain, which the terrain draws, following the
+        ground, over the tiles it has'''
+        overlays = []
+        for (i, v) in enumerate(self.volumes):
+            if v.reference != 'agl' or not self._volume_nearby(v.ring):
+                continue
+            loop = tuple(enu(lat, lon, 0.0, self.lat0, self.lon0)[:2]
+                         for (lat, lon) in v.ring)
+            overlays.append(('volume%u' % i, v.ceiling, loop, v.colour,
+                             self.volume_opacity))
+        return overlays
+
+    def refresh_volumes(self, terrain_height=None):
+        '''draw each volume as see-through walls from below the ground up to
+        its ceiling, with a top for a ceiling above mean sea level; one above
+        the terrain has its top drawn by the terrain'''
+        if terrain_height is not None:
+            self.set_terrain_height(terrain_height)
+        actors = []
+        for v in self.volumes:
+            ring = list(v.ring)
+            if not self._volume_nearby(ring):
+                continue
+            floor = self._volume_floor(ring)
+            if v.reference == 'amsl':
+                # a level ceiling needs no more points than the corners
+                samples = ring + ring[:1]
+                tops = [v.ceiling * self.zexag] * len(samples)
+            else:
+                samples = list(self._terrain_samples(
+                    ring, closed=True, spacing=VOLUME_SAMPLE_SPACING))
+                tops = [self._ground(lat, lon) + v.ceiling * self.zexag
+                        for (lat, lon) in samples]
+            en = [enu(lat, lon, 0.0, self.lat0, self.lon0)[:2]
+                  for (lat, lon) in samples]
+            top = [(e, n, u) for ((e, n), u) in zip(en, tops)]
+            bottom = [(e, n, min(floor, u)) for (e, n, u) in top]
+            actors.append(_wall(bottom, top, v.colour, self.volume_opacity))
+            actors.append(_polyline(top, v.colour, 2.0))
+            if v.reference == 'amsl':
+                actors.append(_lid(top[:-1], v.colour, self.volume_opacity))
+            if self.volume_labels:
+                (lat, lon) = _label_point(ring)
+                if v.reference == 'amsl':
+                    u = v.ceiling * self.zexag
+                else:
+                    u = self._ground(lat, lon) + v.ceiling * self.zexag
+                (e, n, _) = enu(lat, lon, 0.0, self.lat0, self.lon0)
+                actors.append(_label((e, n, u), v.name, v.colour))
+        self._replace('volumes', actors)
 
     def set_rally(self, pts):
         '''pts: list of (lat, lon, amsl, alt): the AMSL altitude a return to
