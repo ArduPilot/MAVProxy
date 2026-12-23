@@ -652,43 +652,43 @@
 
  <graph name='Sensors/Gyroscope/GyroX lowpass Temp'>
   <description></description>
-  <expression>lowpass(degrees(IMU[0].GyrX),0,0.9) lowpass(degrees(IMU[1].GyrX),1,0.9) lowpass(degrees(IMU[2].GyrX),2,0.9) IMU[0].T:2 IMU[1].T:2 IMU[3].T:2</expression>
+  <expression>lowpass(degrees(IMU[0].GyrX),0,0.9) lowpass(degrees(IMU[1].GyrX),1,0.9) lowpass(degrees(IMU[2].GyrX),2,0.9) IMU[0].T:2 IMU[1].T:2 IMU[2].T:2</expression>
   <expression>lowpass(degrees(IMU[0].GyrX),0,0.9) lowpass(degrees(IMU[1].GyrX),1,0.9) IMU[0].T:2 IMU[1].T:2</expression>
   <expression>lowpass(degrees(IMU[0].GyrX),0,0.9) IMU[0].T:2</expression>
  </graph>
 
  <graph name='Sensors/Gyroscope/GyroY lowpass Temp'>
   <description></description>
-  <expression>lowpass(degrees(IMU[0].GyrY),0,0.9) lowpass(degrees(IMU[1].GyrY),1,0.9) lowpass(degrees(IMU[2].GyrY),2,0.9) IMU[0].T:2 IMU[1].T:2 IMU[3].T:2</expression>
+  <expression>lowpass(degrees(IMU[0].GyrY),0,0.9) lowpass(degrees(IMU[1].GyrY),1,0.9) lowpass(degrees(IMU[2].GyrY),2,0.9) IMU[0].T:2 IMU[1].T:2 IMU[2].T:2</expression>
   <expression>lowpass(degrees(IMU[0].GyrY),0,0.9) lowpass(degrees(IMU[1].GyrY),1,0.9) IMU[0].T:2 IMU[1].T:2</expression>
   <expression>lowpass(degrees(IMU[0].GyrY),0,0.9) IMU[0].T:2</expression>
  </graph>
 
  <graph name='Sensors/Gyroscope/GyroZ lowpass Temp'>
   <description></description>
-  <expression>lowpass(degrees(IMU[0].GyrZ),0,0.9) lowpass(degrees(IMU[1].GyrZ),1,0.9) lowpass(degrees(IMU[2].GyrZ),2,0.9) IMU[0].T:2 IMU[1].T:2 IMU[3].T:2</expression>
+  <expression>lowpass(degrees(IMU[0].GyrZ),0,0.9) lowpass(degrees(IMU[1].GyrZ),1,0.9) lowpass(degrees(IMU[2].GyrZ),2,0.9) IMU[0].T:2 IMU[1].T:2 IMU[2].T:2</expression>
   <expression>lowpass(degrees(IMU[0].GyrZ),0,0.9) lowpass(degrees(IMU[1].GyrZ),1,0.9) IMU[0].T:2 IMU[1].T:2</expression>
   <expression>lowpass(degrees(IMU[0].GyrZ),0,0.9) IMU[0].T:2</expression>
  </graph>
 
  <graph name='Sensors/Accelerometer/AccelX lowpass Temp'>
   <description></description>
-  <expression>lowpass(IMU[0].AccX,0,0.9) lowpass(IMU[1].AccX),1,0.9) lowpass(IMU[2].AccX),2,0.9) IMU[0].T:2 IMU[1].T:2 IMU[3].T:2</expression>
-  <expression>lowpass(IMU[0].AccX,0,0.9) lowpass(IMU[1].AccX),1,0.9) IMU[0].T:2 IMU[1].T:2</expression>
+  <expression>lowpass(IMU[0].AccX,0,0.9) lowpass(IMU[1].AccX,1,0.9) lowpass(IMU[2].AccX,2,0.9) IMU[0].T:2 IMU[1].T:2 IMU[2].T:2</expression>
+  <expression>lowpass(IMU[0].AccX,0,0.9) lowpass(IMU[1].AccX,1,0.9) IMU[0].T:2 IMU[1].T:2</expression>
   <expression>lowpass(IMU[0].AccX,0,0.9) IMU[0].T:2</expression>
  </graph>
 
  <graph name='Sensors/Accelerometer/AccelY lowpass Temp'>
   <description></description>
-  <expression>lowpass(IMU[0].AccY,0,0.9) lowpass(IMU[1].AccY),1,0.9) lowpass(IMU[2].AccY),2,0.9) IMU[0].T:2 IMU[1].T:2 IMU[3].T:2</expression>
-  <expression>lowpass(IMU[0].AccY,0,0.9) lowpass(IMU[1].AccY),1,0.9) IMU[0].T:2 IMU[1].T:2</expression>
+  <expression>lowpass(IMU[0].AccY,0,0.9) lowpass(IMU[1].AccY,1,0.9) lowpass(IMU[2].AccY,2,0.9) IMU[0].T:2 IMU[1].T:2 IMU[2].T:2</expression>
+  <expression>lowpass(IMU[0].AccY,0,0.9) lowpass(IMU[1].AccY,1,0.9) IMU[0].T:2 IMU[1].T:2</expression>
   <expression>lowpass(IMU[0].AccY,0,0.9) IMU[0].T:2</expression>
  </graph>
 
  <graph name='Sensors/Accelerometer/AccelZ lowpass Temp'>
   <description></description>
-  <expression>lowpass(IMU[0].AccZ,0,0.9) lowpass(IMU[1].AccZ),1,0.9) lowpass(IMU[2].AccZ),2,0.9) IMU[0].T:2 IMU[1].T:2 IMU[3].T:2</expression>
-  <expression>lowpass(IMU[0].AccZ,0,0.9) lowpass(IMU[1].AccZ),1,0.9) IMU[0].T:2 IMU[1].T:2</expression>
+  <expression>lowpass(IMU[0].AccZ,0,0.9) lowpass(IMU[1].AccZ,1,0.9) lowpass(IMU[2].AccZ,2,0.9) IMU[0].T:2 IMU[1].T:2 IMU[2].T:2</expression>
+  <expression>lowpass(IMU[0].AccZ,0,0.9) lowpass(IMU[1].AccZ,1,0.9) IMU[0].T:2 IMU[1].T:2</expression>
   <expression>lowpass(IMU[0].AccZ,0,0.9) IMU[0].T:2</expression>
  </graph>
 
