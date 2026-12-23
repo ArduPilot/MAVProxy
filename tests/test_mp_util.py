@@ -20,3 +20,12 @@ def test_degrees_to_dms_rounds_seconds_into_minutes():
     assert mp_util.degrees_to_dms(-33.9) == u'-33\u00b054\'00.00"'
     assert mp_util.degrees_to_dms(1.9999999) == u'2\u00b000\'00.00"'
     assert mp_util.degrees_to_dms(-0.999999) == u'-1\u00b000\'00.00"'
+
+
+def test_wrap_360_stays_below_360():
+    assert mp_util.wrap_360(-360) == 0
+    assert mp_util.wrap_360(-720) == 0
+    assert mp_util.wrap_360(-1e-14) == 0
+    assert mp_util.wrap_360(-90) == 270
+    assert mp_util.wrap_360(450) == 90
+    assert mp_util.wrap_180(-360) == 0
