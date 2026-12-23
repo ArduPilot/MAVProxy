@@ -82,7 +82,7 @@ This is the section that maps joystick inputs to rc channels.  It
 consists of a list of control definitions of the form:
 
     - channel: <rc channel number>
-      type: (axis|button|multibutton|hat)
+      type: (axis|button|toggle|multibutton|hat)
       id: <axis id|button id|hat id>
       ...zero or more type-specific parameters...
 
@@ -96,12 +96,17 @@ See "Control types" for more information.
 
 ## Control types
 
-All the control types will accept the following additional parameters:
+The controls accept different options by type:
 
-- `inlow`, `inhigh` -- these define the input range of the control.
-  Default to `-1` and `1`, respectively.
-- `outlow`, `outhigh` -- these define the output range of the rc
-  channel.  Default to `1000` and `2000`, respectively.
+- `axis`: `inlow` and `inhigh` set the input range (default `-1` to `1`);
+  `outlow` and `outhigh` set the output range (default `1000` to `2000`);
+  `invert` reverses the input direction (default `false`).
+- `button`: `outlow` and `outhigh` set the released and pressed values
+  (default `1000` and `2000`).
+- `toggle`: `values` is a list of channel values cycled on each press.
+- `multibutton`: `buttons` is a list of button `id` and `value` pairs.
+- `hat`: `axis` selects `x` or `y`; `outlow` and `outhigh` set the
+  negative and positive values (default `1000` and `2000`).
 
 ### axis
 
@@ -195,8 +200,8 @@ Example:
 
 A `hat` maps one axis of a hat as if it were a toggle switch.
 When the axis goes negative, the corresponding channel value is
-set to `outputlow`.  When the axis goes positive, the value is set
-to `outputhigh`.  No change is made when the axis returns to 0.
+set to `outlow`. When the axis goes positive, the value is set
+to `outhigh`. No change is made when the axis returns to 0.
 
 Example:
 
