@@ -34,6 +34,10 @@ CACHE_DIR = os.path.join(mp_tile.default_cache_path(), "quantized")
 # the fetches are latency bound rather than bandwidth bound, so run them in
 # parallel. One at a time takes minutes on a high latency link such as WSL2.
 TILE_DOWNLOAD_THREADS = 8
+# how long imagery which failed is left before a drape is built again for
+# it, and how often that is looked at
+RETRY_DELAY = 20.0
+RETRY_CHECK = 1.0
 
 # ArduPilot tiles include the optional lighting extension. This decoder warns
 # when it skips that extension, but map3d computes its own VTK normals anyway.
@@ -230,7 +234,41 @@ class Tile:
         self.actor.SetMapper(mapper)
         self.apply_render_settings(brightness, shading, wireframe)
         self.tex_key = None     # currently applied drape key
+        # and the mean zoom of the imagery it draws
+        self.tex_zoom = None
         self.want_key = None    # most recently requested drape key
+        # whether the applied drape shows all its imagery, or imagery of a
+        # lower zoom where its own failed; the imagery tiles it shows
+        # placeholders for, each with the zoom of the imagery drawn there, or
+        # -1 for none; those of them it shows no imagery for, and those it
+        # shows the loading icon for
+        self.tex_complete = False
+        self.tex_missing = set()
+        self.tex_gaps = {}
+        self.tex_uncovered = set()
+        self.tex_loading = set()
+        # when it was last built again, or held, for imagery which failed:
+        # imagery tile key -> time.monotonic()
+        self.tex_retried = {}
+        # a drape that wants imagery still downloading: its key, the imagery
+        # tiles it waits for, whether it is worth showing should they fail,
+        # and its gaps, as tex_gaps
+        self.wait_key = None
+        self.wait_missing = set()
+        self.wait_fills = False
+        self.wait_gaps = {}
+
+    def clear_wait(self):
+        self.wait_key = None
+        self.wait_missing = set()
+        self.wait_fills = False
+        self.wait_gaps = {}
+
+    def retried(self, keys, now):
+        '''those of the imagery tiles keys a drape was built again, or held,
+        for within RETRY_DELAY'''
+        return set(k for k in keys
+                   if now - self.tex_retried.get(k, -RETRY_DELAY) < RETRY_DELAY)
 
     def apply_render_settings(self, brightness, shading, wireframe):
         prop = self.actor.GetProperty()
@@ -283,7 +321,11 @@ class Tile:
         tile_w_m = math.radians(E - W) * R * math.cos(math.radians(mid))
         tex_w = min(1024, max(256, int(tile_w_m / gsd)))
         key = (img_zoom, tex_w)
-        if key == self.tex_key:
+        if self.wait_key is not None and key != self.wait_key:
+            # the camera has moved off the drape waiting for its imagery, or
+            # whose imagery failed: coming back to it asks again
+            self.clear_wait()
+        if key == self.tex_key or key == self.wait_key:
             return None
         return key, (W, S, E, N, img_zoom, tex_w)
 
@@ -305,10 +347,16 @@ class Tile:
         self.tex_key = key
 
 
-def build_texture_image(mt, lock, vw, vs, ve, vn, img_zoom, tex_w, priority=0.0):
+def build_texture_image(mt, lock, vw, vs, ve, vn, img_zoom, tex_w, priority=0.0,
+                        built=None):
     '''worker thread: assemble the draped Mercator image for a tile. Does NOT
     block on downloads (mp_tile fetches imagery on its own thread); missing
-    imagery comes back as placeholders and is refreshed once downloads settle.
+    imagery comes back as placeholders. Returns the image, the keys of the
+    imagery tiles it shows placeholders for, those of them drawn from
+    imagery of a lower zoom, each with that zoom, those of them it shows
+    the loading icon for, and the mean zoom of the imagery it draws, or
+    None for none.  built is the download revision from before it was begun,
+    if known.
 
     priority is the tile's rank from the camera, so the imagery queue drains
     from the middle of the view outwards however the workers interleave.'''
@@ -316,10 +364,45 @@ def build_texture_image(mt, lock, vw, vs, ve, vn, img_zoom, tex_w, priority=0.0)
     C = tex_w / dlon
     tex_h = max(1, int(round(C * (mp_tile.mercator_y(vn) - mp_tile.mercator_y(vs)))))
     gw = R * math.cos(math.radians(vn)) * dlon
+    missing = set()
+    covered = {}
     with lock:   # mp_tile's in-memory cache is not thread-safe
         img = mt.area_to_image(vn, vw, tex_w, tex_h, gw, zoom=img_zoom,
-                               priority=priority)
-    return img
+                               priority=priority, missing=missing,
+                               covered=covered)
+    # drawn with a placeholder while they download: those queued, or whose
+    # download finished since it was begun, as against those which had
+    # failed already.  "loading", though a lower zoom may draw some
+    loading = mt.still_pending(missing)
+    if built is not None:
+        (_, finished) = mt.finished_since(built)
+        loading |= missing if finished is None else missing & finished
+    count = len(mt.area_to_tile_list(vn, vw, tex_w, tex_h, gw, zoom=img_zoom))
+    return img, missing, covered, loading, mean_zoom(count, img_zoom,
+                                                     missing, covered)
+
+
+def mean_zoom(count, img_zoom, missing, covered):
+    '''the mean zoom of the imagery a drape of count imagery tiles draws:
+    img_zoom where its own is drawn, that of those drawn from a lower zoom
+    as covered gives it; or None where it draws none'''
+    own = max(0, count - len(missing))
+    drawn = own + len(covered)
+    if drawn == 0:
+        return None
+    return (own * img_zoom + sum(covered.values())) / float(drawn)
+
+
+def lower_zoom_arrived(arrived, gaps):
+    '''whether, of the set of imagery tiles arrived, one covers one of the
+    imagery tiles of the dict gaps, and is of a lower zoom than it, but a
+    higher one than that gaps gives it: the zoom of the imagery drawn there,
+    or -1 for none'''
+    for (((x, y), zoom, service), drawn) in gaps.items():
+        for shift in range(1, zoom - drawn):
+            if ((x >> shift, y >> shift), zoom - shift, service) in arrived:
+                return True
+    return False
 
 
 class TerrainManager:
@@ -347,7 +430,7 @@ class TerrainManager:
         self.results = queue.Queue()
         self.tex_lock = threading.Lock()
         self.download_revision = mt.download_revision()
-        self.redrape_pending = False
+        self.retry_at = 0.0
         self.last_tc = None
         self.stop = False
         self.workers = [threading.Thread(target=self._worker, daemon=True)
@@ -376,10 +459,15 @@ class TerrainManager:
                 elif kind == "texture":
                     (_tilekey, _tkey, params, priority) = payload
                     (vw, vs, ve, vn, img_zoom, tex_w) = params
-                    img = build_texture_image(self.mt, self.tex_lock,
-                                              vw, vs, ve, vn, img_zoom, tex_w,
-                                              priority)
-                    self.results.put(("texture", jid, (img, payload)))
+                    # imagery arriving from now on may not be in it
+                    built = self.mt.download_revision()
+                    (img, missing, covered, loading,
+                     drawn) = build_texture_image(
+                        self.mt, self.tex_lock, vw, vs, ve, vn, img_zoom,
+                        tex_w, priority, built)
+                    self.results.put(("texture", jid,
+                                      (img, missing, covered, loading, drawn,
+                                       built, payload)))
             except Exception as e:
                 self.results.put(("error", jid, e))
 
@@ -464,6 +552,11 @@ class TerrainManager:
             jid = ("T", key)
             if jid in self.inflight:
                 continue
+            # a newer drape supersedes one waiting for its imagery
+            tile.clear_wait()
+            if tile.want_key is None or tkey[0] != tile.want_key[0]:
+                # a new zoom: its imagery is other imagery
+                tile.tex_retried = {}
             tile.want_key = tkey
             self.inflight.add(jid)
             self.jobs.put(("texture", jid, (key, tkey, params, rank)))
@@ -475,10 +568,17 @@ class TerrainManager:
         start = time.monotonic()
         self.last_tc = tc
         changed = False
+        redrape = False
         revision = self.mt.download_revision()
-        if revision != self.download_revision:
+        if revision != self.download_revision and budget is None:
+            # not while the camera moves: it looks at the disk
+            (revision, arrived) = self.mt.arrived_since(self.download_revision)
             self.download_revision = revision
-            self.redrape_pending = True
+            redrape = self.downloads_finished(arrived)
+        now = time.monotonic()
+        if budget is None and now >= self.retry_at:
+            self.retry_at = now + RETRY_CHECK
+            redrape = self.retry_failed(now) or redrape
         want = self.desired_set(*self.focal_latlon(tc)) if tc is not None else None
         for _ in range(64):
             if budget is not None and time.monotonic() - start > budget:
@@ -503,25 +603,204 @@ class TerrainManager:
                 self.mesh_revision += 1
                 changed = True
             elif kind == "texture":
-                img, (tilekey, tkey, params, _priority) = payload
+                (img, missing, drawn_from, loading, drawn, built,
+                 (tilekey, tkey, params, _priority)) = payload
                 (vw, vs, ve, vn, img_zoom, tex_w) = params
                 tile = self.tiles.get(tilekey)
-                if tile is not None and tkey == tile.want_key:
+                if tile is None:
+                    continue
+                if tkey != tile.want_key:
+                    # asked for before the tile was paged out and back in:
+                    # the tile there now asked for nothing while this ran,
+                    # so ask for what it wants
+                    redrape = True
+                    continue
+                pending = self.mt.still_pending(missing)
+                (_, since) = self.mt.arrived_since(built)
+                if since is None:
+                    arrived = self.mt.downloaded(missing - pending)
+                else:
+                    arrived = missing & since
+                covered = set(drawn_from)
+                gaps = dict((k, drawn_from.get(k, -1)) for k in missing)
+                # what it lacks drawn from a lower zoom, and its imagery no
+                # coarser, on the whole, than that on show: should what it
+                # lacks fail, it is no worse
+                fills = missing <= covered and (
+                    tile.tex_zoom is None or
+                    (drawn is not None and drawn >= tile.tex_zoom))
+                # imagery the drape was rebuilt for, or held for, lately,
+                # which is being fetched again: not held for again
+                held = pending - tile.retried(pending, time.monotonic())
+                # better imagery of a lower zoom for a gap arrived while it
+                # was built
+                better = bool(gaps) and (since is None or
+                                         lower_zoom_arrived(since, gaps))
+                if arrived and not (pending and tile.tex_complete):
+                    # some imagery arrived while this was built: build again,
+                    # showing this meanwhile unless the tile shows better.
+                    # A tile which does, with more imagery still to come, is
+                    # held as below, or shown, and built once that is in.
+                    # Where it is, what failed meanwhile is not held for
+                    # again, should the drape built now fetch it again.  A
+                    # tile with nothing complete holds nothing back, and
+                    # has what failed retried at once
+                    if tile.tex_complete:
+                        now = time.monotonic()
+                        for key in missing - pending - arrived:
+                            tile.tex_retried[key] = now
+                    if not tile.tex_complete:
+                        tile.apply_texture(img, vw, vs, ve, vn, tex_w, tkey)
+                        tile.tex_zoom = drawn
+                        tile.tex_missing = set()
+                        tile.tex_gaps = {}
+                        tile.tex_uncovered = set()
+                        tile.tex_loading = set()
+                        tile.tex_key = None
+                        changed = True
+                    redrape = True
+                elif tile.tex_complete and (held or not fills) and better:
+                    # held back, but built from less than there is now:
+                    # built again rather than held
+                    redrape = True
+                elif held and tile.tex_complete:
+                    # keep the imagery on show rather than replace it with
+                    # placeholders; draw this once its imagery arrives.  If it
+                    # fills what it lacks, built again should the imagery
+                    # fail.  Meanwhile the camera may have moved on
+                    tile.wait_key = tkey
+                    tile.wait_missing = missing
+                    tile.wait_fills = fills
+                    tile.wait_gaps = gaps
+                    redrape = True
+                elif missing and tile.tex_complete and not fills:
+                    # the imagery it lacks failed to download, and would be
+                    # drawn as placeholders: keep what is on show, and do not
+                    # ask for this again until the camera wants something
+                    # else, or the imagery arrives, fetched for another tile.
+                    # Meanwhile the camera may have moved on
+                    tile.wait_key = tkey
+                    tile.wait_missing = missing
+                    tile.wait_fills = False
+                    tile.wait_gaps = gaps
+                    redrape = True
+                else:
+                    # complete; or what failed to download is drawn from a
+                    # lower zoom, as it is when zooming in to imagery on show;
+                    # or nothing better on show: placeholders for imagery
+                    # still on its way, or that failed to come
                     tile.apply_texture(img, vw, vs, ve, vn, tex_w, tkey)
+                    tile.tex_zoom = drawn
+                    failed = missing - pending
+                    # or no worse than a complete drape it takes the place
+                    # of, as when imagery lost is asked for again
+                    tile.tex_complete = ((not pending and failed <= covered) or
+                                         (tile.tex_complete and fills))
+                    # what failed may yet arrive, fetched for another tile
+                    tile.tex_missing = missing
+                    tile.tex_gaps = gaps
+                    tile.tex_uncovered = missing - covered
+                    tile.tex_loading = loading
                     changed = True
-        # Do not let an old placeholder result restore tex_key after it is
-        # invalidated. Wait for every old texture job, then request fresh ones.
-        texture_inflight = any(jid[0] == "T" for jid in self.inflight)
-        if (self.redrape_pending and self.mt.tiles_pending() == 0 and
-                not texture_inflight and tc is not None):
-            self.redrape_pending = False
-            for tile in self.tiles.values():
-                tile.tex_key = None
-            self.update(tc)
-        # after building new tiles, request their textures next update
-        if changed and tc is not None:
+                    if better:
+                        # better imagery of a lower zoom for a gap arrived
+                        # while it was built: built again, it draws that
+                        # there
+                        tile.tex_key = None
+                        redrape = True
+        # after building new tiles, or once imagery a drape waits for has
+        # arrived, request their textures
+        if (changed or redrape) and tc is not None:
             self.update(tc)
         return changed
+
+    def downloads_finished(self, arrived):
+        '''after downloads: forget the drapes whose imagery has arrived, so
+        the next update asks for them again, and built again they show it.
+        arrived is the keys of the imagery tiles downloaded since last time,
+        or None if that is not known.  Returns whether any drape is to be
+        asked for again'''
+        redrape = False
+        now = time.monotonic()
+        for tile in self.tiles.values():
+            # where none of it arrived, the tile keeps waiting, so is not
+            # asked for again, but keeps what it lacks: another tile's drape
+            # may yet fetch it
+            if tile.wait_missing and not self.mt.still_pending(tile.wait_missing):
+                got = self.mt.downloaded(tile.wait_missing)
+                if got:
+                    # what did not come is not held for again, should the
+                    # drape built now fetch it again
+                    for key in tile.wait_missing - got:
+                        tile.tex_retried[key] = now
+                    tile.clear_wait()
+                    redrape = True
+                elif tile.wait_fills:
+                    # none of it came, but the drape draws what it lacks
+                    # from a lower zoom: built again, from what is in the
+                    # cache now, as that may have improved.  Not held again
+                    # for the same imagery, should it be fetched again
+                    for key in tile.wait_missing:
+                        tile.tex_retried[key] = now
+                    tile.clear_wait()
+                    redrape = True
+            if tile.wait_gaps and (arrived is None or lower_zoom_arrived(
+                    arrived, tile.wait_gaps)):
+                # better imagery of a lower zoom arrived for a gap in the
+                # drape waiting: built again, it draws that there
+                tile.clear_wait()
+                redrape = True
+            if tile.tex_missing and not self.mt.still_pending(tile.tex_missing):
+                if self.mt.downloaded(tile.tex_missing):
+                    tile.tex_key = None
+                    tile.tex_missing = set()
+                    tile.tex_gaps = {}
+                    tile.tex_uncovered = set()
+                    tile.tex_loading = set()
+                    redrape = True
+                    continue
+                # what is still missing failed: complete if a lower zoom
+                # draws it all
+                tile.tex_complete = not tile.tex_uncovered
+                if self._retry(tile, now):
+                    redrape = True
+                    continue
+            if tile.tex_gaps and (arrived is None or lower_zoom_arrived(
+                    arrived, tile.tex_gaps)):
+                # better imagery of a lower zoom arrived for a gap in the
+                # drape: built again, it draws that there.  What it lacks is
+                # left as it is until the drape built is shown; and any
+                # drape held is built again too, so is asked for
+                tile.tex_key = None
+                tile.clear_wait()
+                redrape = True
+        return redrape
+
+    def _retry(self, tile, now):
+        '''where a drape shows the loading icon for imagery which failed,
+        build it again, to draw a lower zoom there, or the unavailable icon;
+        but for the same imagery only every RETRY_DELAY, as imagery which
+        failed without being marked unavailable is fetched again each time.
+        Returns whether it is to be built again'''
+        if (tile.tex_key is None or not tile.tex_loading or
+                self.mt.still_pending(tile.tex_loading)):
+            return False
+        retry = tile.tex_loading - tile.retried(tile.tex_loading, now)
+        if not retry:
+            return False
+        for key in retry:
+            tile.tex_retried[key] = now
+        tile.tex_key = None
+        return True
+
+    def retry_failed(self, now):
+        '''every RETRY_CHECK, while the camera is still: drapes whose failed
+        imagery is due another try.  Returns whether any is to be built
+        again'''
+        redrape = False
+        for tile in self.tiles.values():
+            redrape = self._retry(tile, now) or redrape
+        return redrape
 
     def shutdown(self):
         self.stop = True
