@@ -91,6 +91,7 @@ class TestProjection(object):
         (manager.zoom_fine, manager.lod_min) = (12, 8)
         (manager.ring, manager.fine_radius) = (1, 2)
         manager.tiles = {}
+        (manager.mesh_revision, manager.tiles_by_detail) = (0, ([], None))
         return manager
 
     def test_the_camera_looks_across_the_antimeridian(self):
