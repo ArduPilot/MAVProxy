@@ -63,7 +63,7 @@ class LowPassFilter2p:
     
         self.delay_element_2 = self.delay_element_1
         self.delay_element_1 = delay_element_0
-        self.last_output = output
+        self.last_output = output * 1.0
 
         return output
 
