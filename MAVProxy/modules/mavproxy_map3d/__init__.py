@@ -24,11 +24,11 @@ from MAVProxy.modules.mavproxy_map3d.map3d import (
     MISSION_STYLES, TRAIL_LENGTH, RIBBON_WIDTH, missing_packages,
     missing_packages_message)
 
-# fence colours as the 2D map's PolyFence layer uses them (OpenCV BGR)
-FENCE_INCLUSION_BGR = (0, 255, 0)
-FENCE_HOME_INCLUSION_BGR = (0, 255, 96)
-FENCE_EXCLUSION_BGR = (255, 0, 0)
-FENCE_RETURN_BGR = (255, 127, 127)
+# fence colours as the 2D map's PolyFence layer uses them (RGB)
+FENCE_INCLUSION_RGB = (0, 255, 0)
+FENCE_HOME_INCLUSION_RGB = (0, 255, 96)
+FENCE_EXCLUSION_RGB = (255, 0, 0)
+FENCE_RETURN_RGB = (255, 127, 127)
 FENCE_RETURN_RADIUS = 10.0
 # a plane's mission is flown again when the way it points on the ground turns
 # this far, but not more often than this
@@ -43,16 +43,9 @@ HOME_MOVE_CHANGE = 10.0
 APPROACH_CHANGE = 10.0
 
 
-def bgr_to_rgb(bgr, default=(1.0, 0.0, 1.0)):
-    '''SlipMap/OpenCV colours are BGR; VTK wants RGB floats'''
-    try:
-        return tuple(max(0, min(255, int(bgr[i]))) / 255.0 for i in (2, 1, 0))
-    except (IndexError, TypeError, ValueError):
-        return default
-
-
 def rgb_to_vtk(rgb, default=(1.0, 0.0, 1.0)):
-    '''0-255 RGB colours, as kmlread gives them, to the RGB floats VTK wants'''
+    '''0-255 RGB colours, as the 2D map and kmlread use them, to the RGB
+    floats VTK wants'''
     try:
         return tuple(max(0, min(255, int(rgb[i]))) / 255.0 for i in (0, 1, 2))
     except (IndexError, TypeError, ValueError):
@@ -754,35 +747,35 @@ class Map3DModule(mp_module.MPModule):
             return
         shapes = []
         try:
-            for (polygons, bgr) in ((fence_mod.inclusion_polygons(),
-                                     FENCE_INCLUSION_BGR),
+            for (polygons, rgb) in ((fence_mod.inclusion_polygons(),
+                                     FENCE_INCLUSION_RGB),
                                     (fence_mod.exclusion_polygons(),
-                                     FENCE_EXCLUSION_BGR)):
+                                     FENCE_EXCLUSION_RGB)):
                 for polygon in polygons:
                     points = [self._fence_latlon(p) for p in polygon]
                     if len(points) >= 2:
-                        shapes.append(('polygon', points, bgr_to_rgb(bgr)))
+                        shapes.append(('polygon', points, rgb_to_vtk(rgb)))
 
-            for (circles, bgr) in ((fence_mod.inclusion_circles(),
-                                    FENCE_INCLUSION_BGR),
+            for (circles, rgb) in ((fence_mod.inclusion_circles(),
+                                    FENCE_INCLUSION_RGB),
                                    (fence_mod.exclusion_circles(),
-                                    FENCE_EXCLUSION_BGR)):
+                                    FENCE_EXCLUSION_RGB)):
                 for circle in circles:
                     shapes.append(('circle', self._fence_latlon(circle),
-                                   circle.param1, bgr_to_rgb(bgr)))
+                                   circle.param1, rgb_to_vtk(rgb)))
 
             # home circles are centred on home, not on their own lat/lon
             home_circles = fence_mod.home_inclusion_circles()
             if home_circles and self.home_position is not None:
                 for circle in home_circles:
                     shapes.append(('circle', self.home_position, circle.param1,
-                                   bgr_to_rgb(FENCE_HOME_INCLUSION_BGR)))
+                                   rgb_to_vtk(FENCE_HOME_INCLUSION_RGB)))
 
             returnpoint = fence_mod.returnpoint()
             if returnpoint is not None:
                 shapes.append(('circle', self._fence_latlon(returnpoint),
                                FENCE_RETURN_RADIUS,
-                               bgr_to_rgb(FENCE_RETURN_BGR)))
+                               rgb_to_vtk(FENCE_RETURN_RGB)))
         except Exception:
             return
         self.map.set_fence(shapes)
