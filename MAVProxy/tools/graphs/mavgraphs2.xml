@@ -343,9 +343,11 @@
  </graph>
 
  <graph name='Flow/GPS vel body'>
-  <description></description>
-  <expression>GPS.Spd*cos(radians(GPS.GCrs-ATT.Yaw)) (OF.flowY-OF.bodyY)*RFND.Dist1 GPS.Spd*sin(radians(GPS.GCrs-ATT.Yaw)) (OF.flowX-OF.bodyX)*RFND.Dist1*-1</expression>
-  <expression>GPS.Spd*cos(radians(GPS.GCrs-ATT.Yaw)) (OF.flowY-OF.bodyY)*RFND[0].Dist GPS.Spd*sin(radians(GPS.GCrs-ATT.Yaw)) (OF.flowX-OF.bodyX)*RFND[0].Dist*-1</expression>
+  <description>GPS velocity in the body frame (rotated by roll, pitch and yaw) against the velocity from optical flow and rangefinder</description>
+  <expression>(rotation_df(ATT).transposed()*gps_velocity_df(GPS[0])).x (OF.flowY-OF.bodyY)*RFND[0].Dist (rotation_df(ATT).transposed()*gps_velocity_df(GPS[0])).y (OF.flowX-OF.bodyX)*RFND[0].Dist*-1</expression>
+  <expression>(rotation_df(ATT).transposed()*gps_velocity_df(GPS[0])).x (OF.flowY-OF.bodyY)*RFND.Dist1 (rotation_df(ATT).transposed()*gps_velocity_df(GPS[0])).y (OF.flowX-OF.bodyX)*RFND.Dist1*-1</expression>
+  <expression>(rotation_df(ATT).transposed()*gps_velocity_df(GPS)).x (OF.flowY-OF.bodyY)*RFND[0].Dist (rotation_df(ATT).transposed()*gps_velocity_df(GPS)).y (OF.flowX-OF.bodyX)*RFND[0].Dist*-1</expression>
+  <expression>(rotation_df(ATT).transposed()*gps_velocity_df(GPS)).x (OF.flowY-OF.bodyY)*RFND.Dist1 (rotation_df(ATT).transposed()*gps_velocity_df(GPS)).y (OF.flowX-OF.bodyX)*RFND.Dist1*-1</expression>
  </graph>
 
  <graph name='Quadplane/PID Tuning/Pitch/PIQP'>
