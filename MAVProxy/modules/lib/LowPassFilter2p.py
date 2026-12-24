@@ -20,8 +20,11 @@ class LowPassFilter2p:
         self.cutoff_freq = min(cutoff_freq, 0.4 * sample_freq)
         self.sample_freq = sample_freq
         if self.cutoff_freq <= 0.0:
-            # zero cutoff (or sample rate) means pass-through
+            # zero cutoff (or sample rate) means pass-through; restart from the next sample
+            self.delay_element_1 = None
+            self.delay_element_2 = None
             return
+        old_b0 = self.b0
         fr = self.sample_freq/self.cutoff_freq
         ohm = tan(pi/fr)
         c = 1.0+2.0*cos(pi/4.0)*ohm + ohm*ohm
@@ -30,13 +33,19 @@ class LowPassFilter2p:
         self.b2 = self.b0
         self.a1 = 2.0*(ohm*ohm-1.0)/c
         self.a2 = (1.0-2.0*cos(pi/4.0)*ohm+ohm*ohm)/c
+        if self.delay_element_1 is not None and old_b0 > 0.0:
+            # rescale the state so a running filter keeps its output when the rate changes
+            scale = old_b0 / self.b0
+            self.delay_element_1 = self.delay_element_1 * scale
+            self.delay_element_2 = self.delay_element_2 * scale
 
     def apply(self, sample):
         if self.cutoff_freq <= 0.0:
             return sample
         if self.delay_element_1 is None:
             # start in the steady state for this sample, so a constant input gives a constant output
-            self.delay_element_1 = sample * (1.0 / (1.0 + self.a1 + self.a2))
+            # 1 + a1 + a2 equals 4 * b0, which does not round to zero for tiny cutoffs
+            self.delay_element_1 = sample * (1.0 / (4.0 * self.b0))
             self.delay_element_2 = self.delay_element_1
         delay_element_0 = sample - (self.delay_element_1 * self.a1) - (self.delay_element_2 * self.a2)
         output = (delay_element_0 * self.b0) + (self.delay_element_1 * self.b1) + (self.delay_element_2 * self.b2)
