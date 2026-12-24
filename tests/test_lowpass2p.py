@@ -72,3 +72,14 @@ def test_pass_through_then_filtering_starts_from_the_new_input():
 def test_tiny_cutoff_does_not_divide_by_zero():
     f = LowPassFilter2p(100.0, 1e-7)
     assert f.apply(10.0) == pytest.approx(10.0)
+
+
+def test_lowering_the_cutoff_does_not_amplify_a_recent_change():
+    # a 1 cm jump just before vel_filter_hz goes from 30 to 2
+    f = LowPassFilter2p(100.0, 30.0)
+    for _ in range(50):
+        f.apply(1.0)
+    f.apply(1.01)
+    f.set_cutoff_frequency(100.0, 2.0)
+    for _ in range(50):
+        assert abs(f.apply(1.0) - 1.0) < 0.02

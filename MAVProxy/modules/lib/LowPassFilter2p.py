@@ -13,9 +13,13 @@ class LowPassFilter2p:
         self.b2 = 0.0
         self.delay_element_1 = None
         self.delay_element_2 = None
+        self.requested_cutoff = None
+        self.last_output = None
         self.set_cutoff_frequency(sample_freq, cutoff_freq)
 
     def set_cutoff_frequency(self, sample_freq, cutoff_freq):
+        cutoff_changed = cutoff_freq != self.requested_cutoff
+        self.requested_cutoff = cutoff_freq
         # keep well under the Nyquist limit, as ArduPilot does
         self.cutoff_freq = min(cutoff_freq, 0.4 * sample_freq)
         self.sample_freq = sample_freq
@@ -33,7 +37,14 @@ class LowPassFilter2p:
         self.b2 = self.b0
         self.a1 = 2.0*(ohm*ohm-1.0)/c
         self.a2 = (1.0-2.0*cos(pi/4.0)*ohm+ohm*ohm)/c
-        if self.delay_element_1 is not None and old_b0 > 0.0:
+        if self.delay_element_1 is None or old_b0 <= 0.0:
+            return
+        if cutoff_changed:
+            # a new cutoff restarts from the steady state of the last output,
+            # so earlier sample-to-sample noise is not amplified
+            self.delay_element_1 = self.last_output * (1.0 / (4.0 * self.b0))
+            self.delay_element_2 = self.delay_element_1
+        else:
             # rescale the state so a running filter keeps its output when the rate changes
             scale = old_b0 / self.b0
             self.delay_element_1 = self.delay_element_1 * scale
@@ -52,6 +63,7 @@ class LowPassFilter2p:
     
         self.delay_element_2 = self.delay_element_1
         self.delay_element_1 = delay_element_0
+        self.last_output = output
 
         return output
 
