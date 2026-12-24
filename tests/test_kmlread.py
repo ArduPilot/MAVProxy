@@ -29,3 +29,22 @@ def test_line_colour_is_rgb(tmp_path):
     kml.parse()
     polygons = [kml.readObject(n) for n in kml.placemark_nodes()]
     assert polygons[0].line_colour == (255, 0, 0)
+
+
+def test_line_colour_in_3d_map(tmp_path):
+    # the 3D map draws a KML line in the same colour as the 2D map
+    from types import SimpleNamespace
+    from MAVProxy.modules.mavproxy_map3d import Map3DModule
+    path = tmp_path / "red.kml"
+    path.write_text(KML)
+    kml = kmlread.KMLRead(str(path))
+    kml.parse()
+    polygon = [kml.readObject(n) for n in kml.placemark_nodes()][0]
+    line = SimpleNamespace(points=polygon.vertexes,
+                           colour=polygon.line_colour, linewidth=2)
+    kml_mod = SimpleNamespace(map_objects={'kml': {'red line': line}})
+    sent = []
+    module = Map3DModule.__new__(Map3DModule)
+    module.map = SimpleNamespace(set_kml=sent.extend)
+    module.send_kml(kml_mod)
+    assert sent[0][2] == (1.0, 0.0, 0.0)

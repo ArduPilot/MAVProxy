@@ -51,6 +51,14 @@ def bgr_to_rgb(bgr, default=(1.0, 0.0, 1.0)):
         return default
 
 
+def rgb_to_vtk(rgb, default=(1.0, 0.0, 1.0)):
+    '''0-255 RGB colours, as kmlread gives them, to the RGB floats VTK wants'''
+    try:
+        return tuple(max(0, min(255, int(rgb[i]))) / 255.0 for i in (0, 1, 2))
+    except (IndexError, TypeError, ValueError):
+        return default
+
+
 def make_settings():
     '''the module's settings.  The view's own controls set some of them:
     showlabels, missionpath, follow and the render settings'''
@@ -819,7 +827,7 @@ class Map3DModule(mp_module.MPModule):
                         continue
                     if len(points) < 2:
                         continue
-                    rgb = bgr_to_rgb(getattr(obj, 'colour', (255, 0, 255)))
+                    rgb = rgb_to_vtk(getattr(obj, 'colour', (255, 0, 255)))
                     width = max(1.0, float(getattr(obj, 'linewidth', 2.0)))
                     features.append(("%s:%s" % (layer, key), points,
                                      rgb, width))
