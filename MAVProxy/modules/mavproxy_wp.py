@@ -601,7 +601,7 @@ class WPModule(mission_item_protocol.MissionItemProtocolModule):
         elif t == "MISSION_ITEM_INT":
             lat = m.x
             lng = m.y
-            alt = m.z
+            alt = m.z * 1e2
         else:
             return None
         return mavutil.location(lat, lng, alt)
