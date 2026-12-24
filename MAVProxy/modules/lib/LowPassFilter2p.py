@@ -16,8 +16,11 @@ class LowPassFilter2p:
         self.set_cutoff_frequency(sample_freq, cutoff_freq)
 
     def set_cutoff_frequency(self, sample_freq, cutoff_freq):
-        self.cutoff_freq = cutoff_freq
+        # keep well under the Nyquist limit, as ArduPilot does
+        self.cutoff_freq = min(cutoff_freq, 0.4 * sample_freq)
+        self.sample_freq = sample_freq
         if self.cutoff_freq <= 0.0:
+            # zero cutoff (or sample rate) means pass-through
             return
         fr = self.sample_freq/self.cutoff_freq
         ohm = tan(pi/fr)
@@ -29,9 +32,12 @@ class LowPassFilter2p:
         self.a2 = (1.0-2.0*cos(pi/4.0)*ohm+ohm*ohm)/c
 
     def apply(self, sample):
+        if self.cutoff_freq <= 0.0:
+            return sample
         if self.delay_element_1 is None:
-            self.delay_element_1 = sample
-            self.delay_element_2 = sample
+            # start in the steady state for this sample, so a constant input gives a constant output
+            self.delay_element_1 = sample * (1.0 / (1.0 + self.a1 + self.a2))
+            self.delay_element_2 = self.delay_element_1
         delay_element_0 = sample - (self.delay_element_1 * self.a1) - (self.delay_element_2 * self.a2)
         output = (delay_element_0 * self.b0) + (self.delay_element_1 * self.b1) + (self.delay_element_2 * self.b2)
     
