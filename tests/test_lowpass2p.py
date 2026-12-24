@@ -47,3 +47,28 @@ def test_vector3_input():
     f = LowPassFilter2p(1000.0, 98.0)
     v = f.apply(Vector3(1, 2, 3))
     assert (v.x, v.y, v.z) == pytest.approx((1, 2, 3))
+
+
+def test_changing_the_sample_rate_keeps_a_constant_output():
+    # vicon updates the rate about every 0.1 s while the filter is running
+    f = LowPassFilter2p(200.0, 30.0)
+    for _ in range(20):
+        f.apply(10.0)
+    f.set_cutoff_frequency(100.0, 30.0)
+    for _ in range(20):
+        assert f.apply(10.0) == pytest.approx(10.0)
+
+
+def test_pass_through_then_filtering_starts_from_the_new_input():
+    f = LowPassFilter2p(200.0, 30.0)
+    for _ in range(20):
+        f.apply(10.0)
+    f.set_cutoff_frequency(200.0, 0.0)
+    assert f.apply(0.0) == 0.0
+    f.set_cutoff_frequency(200.0, 30.0)
+    assert f.apply(0.0) == pytest.approx(0.0)
+
+
+def test_tiny_cutoff_does_not_divide_by_zero():
+    f = LowPassFilter2p(100.0, 1e-7)
+    assert f.apply(10.0) == pytest.approx(10.0)
