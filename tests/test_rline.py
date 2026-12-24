@@ -53,3 +53,18 @@ class CompleteRulesTest(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class CompleteVariableTest(unittest.TestCase):
+
+    def setUp(self):
+        rline.rline_mpstate = types.SimpleNamespace(
+            status=types.SimpleNamespace(msgs={'ATTITUDE': None}))
+
+    def test_message_name(self):
+        self.assertEqual(rline.complete_variable('abs(ATT'), ['abs(ATTITUDE'])
+
+    def test_text_without_message_name(self):
+        # graph expressions often start with a lower case function
+        self.assertEqual(rline.complete_variable('abs('), [])
+        self.assertEqual(rline.complete_variable('alt'), [])
