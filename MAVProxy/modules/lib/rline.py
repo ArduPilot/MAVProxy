@@ -216,14 +216,16 @@ def complete_variable(text):
             return ret
 
     m2 = re.match("^(.*?)([A-Z0-9][A-Z0-9_]*(\\[[0-9A-Z_]+\\])?)$", text)
-    prefix = m2.group(1)
-    mtype = m2.group(2)
-    ret = []
-    for k in list(rline_mpstate.status.msgs.keys()):
-        if k.startswith(mtype):
-            ret.append(prefix + k + suffix)
-    if len(ret):
-        return ret
+    # no match when the text does not end in a message name, e.g. "abs("
+    if m2 is not None:
+        prefix = m2.group(1)
+        mtype = m2.group(2)
+        ret = []
+        for k in list(rline_mpstate.status.msgs.keys()):
+            if k.startswith(mtype):
+                ret.append(prefix + k + suffix)
+        if len(ret):
+            return ret
 
     try:
         if mavutil.evaluate_expression(text, rline_mpstate.status.msgs) is not None:
