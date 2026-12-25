@@ -134,8 +134,8 @@ class proximity(mp_module.MPModule):
             rotation_start = -90 + heading
             for i in range(0, 72):
                 slipkey = '%s-POS%u' % (tlayer, i)
-                if m.distances[i] == m.max_distance+1:
-                    # no measurement
+                if m.distances[i] == 65535 or m.distances[i] == m.max_distance+1:
+                    # element not used, or no obstacle in this sector
                     self.foreach_map(lambda a_map : a_map.remove_object(slipkey))
                     measurement_count += 1
                     continue
