@@ -169,7 +169,7 @@ def show_attitude():
     SIEA = mlog.messages.get('SIEA',None)
     GPS = mlog.messages.get('GPS',None)
     SIVL = mlog.messages.get('SIVL',None)
-    if SIGA is None or ATT is None or SIEN is None or GPS is None or SIEA is None:
+    if SIGA is None or ATT is None or SIEN is None or GPS is None or SIEA is None or SIVL is None:
         return
     from pymavlink.rotmat import Matrix3
     from pymavlink.rotmat import Vector3
@@ -231,5 +231,5 @@ while True:
             tmax = m.TMax
             tmin = m.TMin
             im.set_title("Range (%.1f %.1f) TV=%d t=%.1f" % (tmin, tmax, threshold_value, frame_counter/30.0))
-            print(m.TMin, m.TMax, threshold_value, vtime, frame_counter/30.0)
+            print(m.TMin, m.TMax, threshold_value, frame_counter/30.0)
 
