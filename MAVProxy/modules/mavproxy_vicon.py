@@ -115,7 +115,8 @@ class ViconModule(mp_module.MPModule):
                 last_rate = time.time()
                 frame_count = 0
                 print("Vicon frame rate %.1f" % frame_rate)
-                self.actual_frame_rate = frame_rate
+                # the loop below sleeps 10 ms per pass, so it sees at most about 100 frames a second
+                self.actual_frame_rate = min(frame_rate, 100.0)
 
             if self.vicon_settings.gps_rate > 0:
                 gps_period_ms = 1000 // self.vicon_settings.gps_rate
