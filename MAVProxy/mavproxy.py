@@ -321,6 +321,8 @@ class MPState(object):
 
             MPSetting('sys_status_error_warn_interval', int, 30, 'interval to warn of autopilot software failure'),
 
+            MPSetting('statustext_dedup_interval', float, 2, 'Seconds to suppress repeats of the last statustext (0 to show all)', range=(0, 3600), increment=1),  # noqa
+
             MPSetting('inhibit_screensaver_when_armed', bool, False, 'inhibit screensaver while vehicle armed'),
 
             MPSetting('timeout', int, 5, 'Number of seconds with no packets for a link to considered down', range=(0, 255), increment=1),  # noqa
