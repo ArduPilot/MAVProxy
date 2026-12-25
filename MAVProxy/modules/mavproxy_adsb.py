@@ -55,7 +55,7 @@ def get_threat_height(emitter_type):
     if emitter_type < 14:
         ''' adsb emitters for all crude vehicles are < 14 (UAV) '''
         return 76
-    return obc_height.get(emitter_type)
+    return obc_height.get(emitter_type, 76)
 
 def get_threat_icon(emitter_type, default_icon):
 
@@ -249,7 +249,11 @@ class ADSBModule(mp_module.MPModule):
         # emitter_type so we don't render every live aircraft as the
         # placeholder "flag" icon.
         icao = state['ICAO_address']
-        if icao <= 0x003FFF or icao >= 0xA00000:
+        if state.get('emitter_type') == 255:
+            # ArduPilot's object avoidance database sends its items with
+            # emitter_type 255 and the item index as the ICAO address
+            emitter_type = 255
+        elif icao <= 0x003FFF or icao >= 0xA00000:
             emitter_type = get_internal_emitter(icao)
         else:
             emitter_type = state.get('emitter_type', 0) or 0
