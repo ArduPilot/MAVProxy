@@ -111,7 +111,7 @@ class DGPSModule(mp_module.MPModule):
             self.master.mav.gps_rtcm_data_send(
                 flags,
                 0,
-                bytearray("".ljust(180, '\0')))
+                bytearray(180))
             
         self.inject_seq_nr += 1
 
