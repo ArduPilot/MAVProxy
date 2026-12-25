@@ -142,11 +142,22 @@ class ADSBModule(mp_module.MPModule):
             print("total threat count: %u  active threat count: %u" %
                   (len(self.threat_vehicles), len(self.active_threat_ids)))
 
+            # distance from our current position, if we have one
+            GPI = self.master.messages.get("GLOBAL_POSITION_INT", None)
             for id in self.threat_vehicles.keys():
-                print("id: %s  distance: %.2f m callsign: %s  alt: %.2f" % (id,
-                                                                            self.threat_vehicles[id].distance,
-                                                                            self.threat_vehicles[id].state['callsign'],
-                                                                            self.threat_vehicles[id].state['altitude']))
+                state = self.threat_vehicles[id].state
+                alt = state['altitude'] * 0.001
+                if GPI is None:
+                    distance = "unknown"
+                else:
+                    ours = (GPI.lat * 1.0e-7, GPI.lon * 1.0e-7, GPI.alt * 0.001)
+                    theirs = (state['lat'] * 1.0e-7, state['lon'] * 1.0e-7, alt)
+                    distance = "%.2f m" % sqrt(self.get_h_distance(ours, theirs)**2 +
+                                               self.get_v_distance(ours, theirs)**2)
+                print("id: %s  distance: %s callsign: %s  alt: %.2f m" % (id,
+                                                                          distance,
+                                                                          state['callsign'],
+                                                                          alt))
         elif args[0] == "set":
             self.ADSB_settings.command(args[1:])
         else:
