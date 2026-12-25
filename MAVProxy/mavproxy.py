@@ -101,6 +101,8 @@ class MPStatus(object):
         self.altitude = 0
         self.last_distance_announce = 0.0
         self.stop_event = threading.Event()
+        # exit status once stop_event is set; error paths set it non-zero
+        self.exit_code = 0
         self.flightmode = 'MAV'
         self.last_mode_announce = 0
         self.last_mode_announced = 'MAV'
@@ -1213,6 +1215,7 @@ def open_telemetry_logs(logpath_telem, logpath_telem_raw):
             stat = os.statvfs(logpath_telem)
             if stat.f_bfree*stat.f_bsize < 209715200:
                 print("ERROR: Not enough free disk space for logfile")
+                mpstate.status.exit_code = 1
                 mpstate.status.stop_event.set()
                 return
 
@@ -1223,6 +1226,7 @@ def open_telemetry_logs(logpath_telem, logpath_telem_raw):
         t.start()
     except Exception as e:
         print("ERROR: opening log file for writing: %s" % e)
+        mpstate.status.exit_code = 1
         mpstate.status.stop_event.set()
         return
 
@@ -2026,6 +2030,7 @@ if __name__ == '__main__':
                 # not one of ours.  Report it, but still unload the
                 # modules rather than dying here
                 traceback.print_exc()
+                mpstate.status.exit_code = 1
                 mpstate.status.stop_event.set()
         except KeyboardInterrupt:
             immediate_exit(signal.SIGINT)
@@ -2049,4 +2054,4 @@ if __name__ == '__main__':
                 # same Ctrl-C; that must not cost us the other modules
                 print("Unloading module %s failed: %s" % (m.name, ex))
 
-    sys.exit(1)
+    sys.exit(mpstate.status.exit_code)

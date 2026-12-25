@@ -202,7 +202,7 @@ class ShutdownTest(unittest.TestCase):
                       'MAVProxy to exit')
         self.read(0.1)
         output = self.output.decode(errors='replace')
-        self.assertEqual(self.process.returncode, 1, output)
+        self.assertEqual(self.process.returncode, 0, output)
         self.assertNotIn('forcing an exit', output)
         for module in ['link'] + MODULES.split(','):
             self.assertIn('Unloading module %s\r\n' % module, output)
