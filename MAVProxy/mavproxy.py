@@ -397,33 +397,190 @@ class MPState(object):
                 return True
         ex = None
         ex_modpath = None
-        for modpath in modpaths:
+
+        def callback_module_owner(cb):
             try:
-                m = import_package(modpath)
-                reload(m)
-                module = m.init(mpstate, **kwargs)
-                if isinstance(module, mp_module.MPModule):
-                    mpstate.modules.append((module, m))
-                    if not quiet:
-                        if kwargs:
-                            print("Loaded module %s with kwargs = %s" % (modname, kwargs))
-                        else:
-                            print("Loaded module %s" % (modname,))
-                    return True
-                else:
-                    ex = "%s.init did not return a MPModule instance" % modname
-                    break
-            except ImportError as msg:
-                # keep the first real failure, so a fallback modpath's "No
-                # module named X" cannot hide it. A ModuleNotFoundError naming
-                # the modpath we just tried only says that path does not exist,
-                # so let a later attempt replace it with its own reason
-                if (ex is None or
-                        (isinstance(ex, ModuleNotFoundError) and ex.name == ex_modpath)):
-                    ex = msg
-                    ex_modpath = modpath
-                if mpstate.settings.moddebug > 1:
-                    print(get_exception_stacktrace(msg))
+                target = getattr(cb, 'func', cb)
+                owner = getattr(target, '__self__', None)
+            except ReferenceError:
+                return None, True
+            if isinstance(owner, mp_module.MPModule):
+                return owner, False
+            return None, False
+
+        def iter_callback_owners(commands, completion_fns):
+            for entry in (commands or {}).values():
+                cb = entry[0] if isinstance(entry, tuple) and entry else None
+                owner, _ = callback_module_owner(cb)
+                if owner is not None:
+                    yield owner
+            for cb in (completion_fns or {}).values():
+                owner, _ = callback_module_owner(cb)
+                if owner is not None:
+                    yield owner
+
+        load_ctx = getattr(mpstate, '_load_module_ctx', None)
+        owns_load_ctx = load_ctx is None
+        if owns_load_ctx:
+            initial_loaded = {id(mod): mod for (mod, _) in mpstate.modules}
+            initial_stale = {}
+            for owner in iter_callback_owners(
+                mpstate.command_map,
+                getattr(mpstate, 'completion_functions', None),
+            ):
+                if id(owner) not in initial_loaded:
+                    initial_stale[id(owner)] = owner
+            for mod in mpstate.public_modules.values():
+                if isinstance(mod, mp_module.MPModule) and id(mod) not in initial_loaded:
+                    initial_stale[id(mod)] = mod
+            load_ctx = {
+                'known_loaded': initial_loaded,
+                'stale': initial_stale,
+            }
+            mpstate._load_module_ctx = load_ctx
+
+        try:
+            for modpath in modpaths:
+                prev_modules = [mod for (mod, _) in mpstate.modules]
+                for mod in prev_modules:
+                    load_ctx['known_loaded'][id(mod)] = mod
+                prev_public = dict(mpstate.public_modules)
+                prev_multi = {k: list(v) for k, v in mpstate.multi_instance.items()}
+                prev_counts = dict(mpstate.instance_count)
+                prev_commands = dict(mpstate.command_map) if mpstate.command_map is not None else None
+                prev_completions = dict(mpstate.completions)
+                prev_completion_fns = (
+                    dict(mpstate.completion_functions)
+                    if getattr(mpstate, 'completion_functions', None) is not None
+                    else None
+                )
+                prev_map = mpstate.map
+                prev_map_functions = dict(mpstate.map_functions)
+                enclosing_owners = {}
+                if not owns_load_ctx:
+                    for owner in iter_callback_owners(prev_commands, prev_completion_fns):
+                        if (id(owner) not in load_ctx['known_loaded'] and
+                                id(owner) not in load_ctx['stale']):
+                            enclosing_owners[id(owner)] = owner
+                    for mod in prev_public.values():
+                        if (isinstance(mod, mp_module.MPModule) and
+                                id(mod) not in load_ctx['known_loaded'] and
+                                id(mod) not in load_ctx['stale']):
+                            enclosing_owners[id(mod)] = mod
+
+                def restore_module_state():
+                    loaded_ids = {id(mod) for (mod, _) in mpstate.modules}
+                    for name, mod in list(mpstate.public_modules.items()):
+                        if id(mod) not in loaded_ids and mod is not prev_public.get(name):
+                            if (name in prev_public and
+                                    (id(prev_public[name]) in loaded_ids or
+                                     id(prev_public[name]) in enclosing_owners)):
+                                mpstate.public_modules[name] = prev_public[name]
+                            else:
+                                del mpstate.public_modules[name]
+                    for base_name, instances in list(mpstate.multi_instance.items()):
+                        prev_ids = {id(mod) for mod in prev_multi.get(base_name, ())}
+                        kept = [mod for mod in instances if id(mod) in loaded_ids or id(mod) in prev_ids]
+                        if len(kept) != len(instances):
+                            if kept:
+                                mpstate.multi_instance[base_name] = kept
+                                max_instance = max(
+                                    (getattr(mod, 'instance', 0) for mod in kept),
+                                    default=0,
+                                )
+                                mpstate.instance_count[base_name] = max(
+                                    prev_counts.get(base_name, 0), len(kept), max_instance
+                                )
+                            else:
+                                del mpstate.multi_instance[base_name]
+                                if base_name in prev_counts:
+                                    mpstate.instance_count[base_name] = prev_counts[base_name]
+                                else:
+                                    mpstate.instance_count.pop(base_name, None)
+
+                    def is_unloaded_module_callback(cb):
+                        owner, expired = callback_module_owner(cb)
+                        if expired:
+                            return True
+                        return (
+                            owner is not None and
+                            id(owner) not in loaded_ids and
+                            id(owner) not in enclosing_owners
+                        )
+
+                    # Skip shared command/completion/map rollback if init() changed loaded modules.
+                    cur_modules = [mod for (mod, _) in mpstate.modules]
+                    modules_unchanged = (
+                        len(cur_modules) == len(prev_modules) and
+                        all(cur is prev for cur, prev in zip(cur_modules, prev_modules))
+                    )
+                    if modules_unchanged:
+                        skipped_commands = set()
+                        if prev_commands is not None and mpstate.command_map is not None:
+                            mpstate.command_map.clear()
+                            for cmd_name, entry in prev_commands.items():
+                                cb = entry[0] if isinstance(entry, tuple) and entry else None
+                                if is_unloaded_module_callback(cb):
+                                    skipped_commands.add(cmd_name)
+                                else:
+                                    mpstate.command_map[cmd_name] = entry
+                        mpstate.completions.clear()
+                        for cmd_name, comp in prev_completions.items():
+                            if cmd_name not in skipped_commands:
+                                mpstate.completions[cmd_name] = comp
+                        if (prev_completion_fns is not None and
+                                getattr(mpstate, 'completion_functions', None) is not None):
+                            mpstate.completion_functions.clear()
+                            for fn_name, cb in prev_completion_fns.items():
+                                if not is_unloaded_module_callback(cb):
+                                    mpstate.completion_functions[fn_name] = cb
+                        prev_map_dead = (
+                            prev_map is not None and
+                            callable(getattr(prev_map, 'is_alive', None)) and
+                            not prev_map.is_alive()
+                        )
+                        if mpstate.map is not None and mpstate.map is not prev_map:
+                            mpstate.map = None if prev_map_dead else prev_map
+                        if mpstate.map_functions and mpstate.map_functions != prev_map_functions:
+                            mpstate.map_functions.clear()
+                            if not prev_map_dead:
+                                mpstate.map_functions.update(prev_map_functions)
+
+                try:
+                    m = import_package(modpath)
+                    reload(m)
+                    try:
+                        module = m.init(mpstate, **kwargs)
+                    except BaseException:
+                        restore_module_state()
+                        raise
+                    if isinstance(module, mp_module.MPModule):
+                        mpstate.modules.append((module, m))
+                        load_ctx['known_loaded'][id(module)] = module
+                        if not quiet:
+                            if kwargs:
+                                print("Loaded module %s with kwargs = %s" % (modname, kwargs))
+                            else:
+                                print("Loaded module %s" % (modname,))
+                        return True
+                    else:
+                        restore_module_state()
+                        ex = "%s.init did not return a MPModule instance" % modname
+                        break
+                except ImportError as msg:
+                    # keep the first real failure, so a fallback modpath's "No
+                    # module named X" cannot hide it. A ModuleNotFoundError naming
+                    # the modpath we just tried only says that path does not exist,
+                    # so let a later attempt replace it with its own reason
+                    if (ex is None or
+                            (isinstance(ex, ModuleNotFoundError) and ex.name == ex_modpath)):
+                        ex = msg
+                        ex_modpath = modpath
+                    if mpstate.settings.moddebug > 1:
+                        print(get_exception_stacktrace(msg))
+        finally:
+            if owns_load_ctx:
+                mpstate._load_module_ctx = None
         help_traceback = ""
         if mpstate.settings.moddebug < 3:
             help_traceback = " Use 'set moddebug 3' in the MAVProxy console to enable traceback"
