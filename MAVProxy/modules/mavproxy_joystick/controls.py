@@ -117,7 +117,7 @@ class Axis (Control):
     def value(self):
         val = self.joystick.get_axis(self.id)
         if self.invert:
-            val = -val
+            val = self.inlow + self.inhigh - val
 
         return scale(val, inlow=self.inlow, inhigh=self.inhigh, outlow=self.outlow, outhigh=self.outhigh)
 
@@ -191,7 +191,7 @@ class Joystick (object):
                           for k in control.keys()
                           if k in ['outlow', 'outhigh']}
 
-                handler = Hat(self.joystick, control['id'], control['axis'])
+                handler = Hat(self.joystick, control['id'], control['axis'], **kwargs)
 
             self.channels[control['channel']-1] = handler
 
