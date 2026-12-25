@@ -51,10 +51,6 @@ class CompleteRulesTest(unittest.TestCase):
         self.assertEqual(rline.complete_rules(rules, ['other', '1']), [])
 
 
-if __name__ == '__main__':
-    unittest.main()
-
-
 class CompleteVariableTest(unittest.TestCase):
 
     def setUp(self):
@@ -68,3 +64,7 @@ class CompleteVariableTest(unittest.TestCase):
         # graph expressions often start with a lower case function
         self.assertEqual(rline.complete_variable('abs('), [])
         self.assertEqual(rline.complete_variable('alt'), [])
+
+
+if __name__ == '__main__':
+    unittest.main()
