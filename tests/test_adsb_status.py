@@ -108,3 +108,16 @@ def test_h_distance_antipodal():
     # two antipodal points where rounding puts the haversine term just above 1
     d = module.get_h_distance((-43.5577, 122.3446, 0.0), (43.5577, -57.6554, 0.0))
     assert d == pytest.approx(pi * 6371000)
+
+
+def test_status_with_zero_position(capsys):
+    # the vehicle sends 0,0 before it has a position
+    gpi = SimpleNamespace(lat=0, lon=0, alt=0)
+    module = make_module({"GLOBAL_POSITION_INT": gpi})
+    module.add_vehicle(adsb_vehicle_state())
+
+    module.cmd_ADSB(["status"])
+
+    line = capsys.readouterr().out.splitlines()[1]
+    assert "distance: unknown" in line
+    assert line.endswith("alt: 110.00 m")
