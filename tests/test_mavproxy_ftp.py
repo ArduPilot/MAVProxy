@@ -408,6 +408,190 @@ class TestConcurrentFTP(unittest.TestCase):
         # One packet terminated session 0; the other launched queued session 5.
         self.assertEqual(request_session(self.mpstate._master.mav.sent[-1]), 5)
 
+    def test_open_adopts_session_assigned_by_server(self):
+        results = []
+        self.ftp.next_session = 77
+        self.ftp.cmd_get(['/params'], callback=lambda fh: results.append(fh.read()))
+        sent = self.mpstate._master.mav.sent
+        self.assertEqual(request_session(sent[-1]), 77)
+
+        # PX4 has a single session and always answers with session 0
+        self.ftp.mavlink_packet(reply(0, mavproxy_ftp.OP_OpenFileRO,
+                                      payload=struct.pack('<I', 4)))
+        self.assertEqual(request_opcode(sent[-1]), mavproxy_ftp.OP_BurstReadFile)
+        self.assertEqual(request_session(sent[-1]), 0)
+        self.ftp.mavlink_packet(reply(0, mavproxy_ftp.OP_BurstReadFile,
+                                      payload=b'data', burst_complete=1, seq=2))
+        self.assertEqual(results, [b'data'])
+        self.assertEqual(request_opcode(sent[-1]), mavproxy_ftp.OP_TerminateSession)
+        self.assertEqual(request_session(sent[-1]), 0)
+        self.assertEqual(self.ftp.workers, {})
+
+    def test_upload_adopts_session_assigned_by_server(self):
+        completed = []
+        self.ftp.next_session = 77
+        self.ftp.cmd_put(['unused', '/remote'], fh=io.BytesIO(b'data'),
+                         callback=completed.append)
+        sent = self.mpstate._master.mav.sent
+        self.ftp.mavlink_packet(reply(0, mavproxy_ftp.OP_CreateFile))
+        self.assertEqual(request_opcode(sent[-1]), mavproxy_ftp.OP_WriteFile)
+        self.assertEqual(request_session(sent[-1]), 0)
+        self.ftp.mavlink_packet(reply(0, mavproxy_ftp.OP_WriteFile, seq=2))
+        self.ftp.mavlink_packet(reply(0, mavproxy_ftp.OP_TerminateSession, seq=3))
+        self.assertEqual(completed, [4])
+
+    def test_unrelated_replies_do_not_change_session(self):
+        self.ftp.next_session = 77
+        self.ftp.cmd_get(['/params'], callback=lambda fh: None)
+        for message in (
+                reply(0, mavproxy_ftp.OP_OpenFileRO, seq=9),
+                reply(0, mavproxy_ftp.OP_OpenFileRO, source_system=2),
+                reply(0, mavproxy_ftp.OP_CreateFile),
+                reply(0, mavproxy_ftp.OP_BurstReadFile, payload=b'old')):
+            self.ftp.mavlink_packet(message)
+        self.assertEqual(list(self.ftp.workers), [77])
+        self.assertEqual(self.ftp.server_assigned_targets, set())
+
+    def start_get(self, name, results, **kwargs):
+        '''start a download, returns the sequence number of its open request'''
+        self.ftp.cmd_get([name], callback=lambda fh: results.append(fh and fh.read()), **kwargs)
+        return struct.unpack('<H', self.mpstate._master.mav.sent[-1][:2])[0]
+
+    def last_request(self):
+        payload = self.mpstate._master.mav.sent[-1]
+        return struct.unpack('<HBB', payload[:4])
+
+    def test_late_open_reply_after_cancel_keeps_multiple_sessions(self):
+        results = []
+        self.ftp.next_session = 77
+        first = self.start_get('/first', results)
+        self.ftp.cmd_cancel()
+        second = self.start_get('/second', results)
+        # ArduPilot keeps the requested session number
+        self.ftp.mavlink_packet(reply(77, mavproxy_ftp.OP_OpenFileRO, seq=first + 1))
+        self.assertEqual(self.ftp.workers[78].session, 78)
+        self.assertEqual(self.ftp.server_assigned_targets, set())
+        self.ftp.mavlink_packet(reply(78, mavproxy_ftp.OP_OpenFileRO, seq=second + 1))
+        self.assertEqual(self.last_request()[1:], (78, mavproxy_ftp.OP_BurstReadFile))
+        self.start_get('/third', results)
+        self.assertEqual(len(self.ftp.workers), 2)
+
+    def test_late_open_reply_after_cancel_closes_the_server_session(self):
+        results = []
+        self.ftp.next_session = 77
+        first = self.start_get('/first', results)
+        self.ftp.cmd_cancel()
+        self.start_get('/second', results)
+        self.ftp.mavlink_packet(reply(0, mavproxy_ftp.OP_OpenFileRO, seq=first + 1))
+        self.assertEqual(self.last_request()[1:], (0, mavproxy_ftp.OP_TerminateSession))
+        self.assertTrue(self.ftp.workers[78].session_waiting)
+
+    def test_old_replies_on_a_reused_session_are_ignored(self):
+        results = []
+        self.ftp.next_session = 77
+        old = None
+        for data in (b'old', b'new'):
+            seq = self.start_get('/file', results)
+            self.ftp.mavlink_packet(reply(0, mavproxy_ftp.OP_OpenFileRO, seq=seq + 1))
+            if old is not None:
+                self.ftp.mavlink_packet(old)
+            block = reply(0, mavproxy_ftp.OP_BurstReadFile, payload=data, burst_complete=1, seq=seq + 2)
+            self.ftp.mavlink_packet(block)
+            old = block
+        self.assertEqual(results, [b'old', b'new'])
+
+    def test_close_follows_the_sequence_of_streamed_replies(self):
+        results = []
+        self.ftp.next_session = 77
+        seq = self.start_get('/small', results)
+        self.ftp.mavlink_packet(reply(0, mavproxy_ftp.OP_OpenFileRO, seq=seq + 1))
+        self.ftp.mavlink_packet(reply(0, mavproxy_ftp.OP_BurstReadFile, payload=b'x', seq=seq + 2))
+        self.ftp.mavlink_packet(reply(0, mavproxy_ftp.OP_BurstReadFile, opcode=mavproxy_ftp.OP_Nack,
+                                      payload=bytes([mavproxy_ftp.ERR_EndOfFile]), offset=1, seq=seq + 3))
+        self.assertEqual(results, [b'x'])
+        # PX4 would take seq + 2 as a repeated request and not close the file
+        self.assertEqual(self.last_request(), (seq + 3, 0, mavproxy_ftp.OP_TerminateSession))
+
+    def test_two_components_can_both_assign_session_zero(self):
+        results = []
+        self.ftp.next_session = 77
+        seqs = {component: self.start_get('/file', results, target_component=component)
+                for component in (1, 100)}
+        self.assertEqual(seqs, {1: 0, 100: 0})
+        for opcode, payload in ((mavproxy_ftp.OP_OpenFileRO, b''), (mavproxy_ftp.OP_BurstReadFile, None)):
+            for component in seqs:
+                data = b'from %u' % component if payload is None else payload
+                self.ftp.mavlink_packet(reply(
+                    0, opcode, payload=data, burst_complete=1, source_component=component,
+                    seq=1 if opcode == mavproxy_ftp.OP_OpenFileRO else 2))
+        self.assertEqual(results, [b'from 1', b'from 100'])
+
+    def test_session_zero_is_not_allocated_after_wrapping(self):
+        self.ftp.next_session = 255
+        self.assertEqual([self.ftp._allocate_session() for _ in range(2)], [255, 1])
+
+    def test_refused_open_waits_until_the_server_closes_an_abandoned_file(self):
+        self.ftp.server_assigned_targets.add((1, 1))
+        self.ftp.next_session = 77
+        seq = self.start_get('/file', [])
+        self.ftp.mavlink_packet(reply(77, mavproxy_ftp.OP_OpenFileRO, opcode=mavproxy_ftp.OP_Nack,
+                                      payload=bytes([mavproxy_ftp.ERR_NoSessionsAvailable]), seq=seq + 1))
+        sent = self.mpstate._master.mav.sent
+        refused = time.time()
+        for delay, count in ((5, 1), (12, 2)):
+            with mock.patch.object(mavproxy_ftp.time, 'time', return_value=refused + delay):
+                self.ftp.idle_task()
+            self.assertEqual(len(sent), count)
+
+    def check_single_session_server(self, replaces_open_file):
+        files = {'/first': b'1', '/second': b'22', '/third': b'333'}
+        results = {}
+        opened = None
+        last_reply = None
+        self.ftp.next_session = 77
+        self.ftp.ftp_settings.retry_time = 0
+        # the vehicle is addressed as system 0 until it has been detected
+        for system, name in enumerate(files):
+            self.ftp.cmd_get([name], target_system=min(system, 1),
+                             callback=lambda fh, name=name:
+                             results.update({name: fh.read()}))
+        sent = self.mpstate._master.mav.sent
+        self.assertEqual(len(sent), 3)
+        for _ in range(20):
+            requests, sent[:] = list(sent), []
+            for request in requests:
+                seq, session, opcode, size = struct.unpack('<HBBB', request[:5])
+                if last_reply is not None and last_reply[1]['seq'] == seq + 1:
+                    # PX4 repeats its last reply without looking at the request
+                    self.ftp.mavlink_packet(reply(last_reply[0], **last_reply[1]))
+                    continue
+                answer = {'req_opcode': opcode, 'seq': seq + 1}
+                if opcode == mavproxy_ftp.OP_OpenFileRO:
+                    if opened is not None and not replaces_open_file:
+                        answer.update(opcode=mavproxy_ftp.OP_Nack,
+                                      payload=bytes([mavproxy_ftp.ERR_NoSessionsAvailable]))
+                    else:
+                        opened = bytes(request[12:12 + size]).decode()
+                        session = 0
+                        answer['payload'] = struct.pack('<I', len(files[opened]))
+                elif opcode == mavproxy_ftp.OP_BurstReadFile:
+                    answer.update(payload=files[opened], burst_complete=1)
+                elif opcode == mavproxy_ftp.OP_TerminateSession:
+                    opened = None
+                last_reply = (session, answer)
+                self.ftp.mavlink_packet(reply(session, **answer))
+            for worker in self.ftp.workers.values():
+                worker.last_op_time = 0
+            self.ftp.idle_task()
+        self.assertEqual(results, files)
+        self.assertEqual(self.ftp.workers, {})
+
+    def test_single_session_server_which_replaces_the_open_file(self):
+        self.check_single_session_server(replaces_open_file=True)
+
+    def test_single_session_server_which_refuses_a_second_open(self):
+        self.check_single_session_server(replaces_open_file=False)
+
     def test_server_session_exhaustion_waits_and_retries(self):
         callbacks = []
         self.ftp.cmd_get(['/params'], callback=callbacks.append)
