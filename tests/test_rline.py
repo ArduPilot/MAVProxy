@@ -66,5 +66,23 @@ class CompleteVariableTest(unittest.TestCase):
         self.assertEqual(rline.complete_variable('alt'), [])
 
 
+class CompleteAfterExpressionTest(unittest.TestCase):
+    # graph's rule is '(VARIABLE) (VARIABLE) ...', so completing the second
+    # word needs the first one, a finished expression, to match (VARIABLE)
+
+    def setUp(self):
+        from pymavlink.dialects.v20 import ardupilotmega as mavlink
+        attitude = mavlink.MAVLink_attitude_message(0, 0.1, 0.2, 0.3, 0, 0, 0)
+        rline.rline_mpstate = types.SimpleNamespace(
+            status=types.SimpleNamespace(msgs={'ATTITUDE': attitude}),
+            completion_functions={'(VARIABLE)': rline.complete_variable})
+
+    def test_word_after_finished_expression(self):
+        rules = ['(VARIABLE) (VARIABLE)']
+        self.assertEqual(
+            rline.complete_rules(rules, ['abs(ATTITUDE.roll)', 'ATT']),
+            ['ATTITUDE'])
+
+
 if __name__ == '__main__':
     unittest.main()
