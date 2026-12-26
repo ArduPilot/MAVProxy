@@ -32,6 +32,7 @@ class SecureCommandModule(mp_module.MPModule):
         self.public_keys = [None]*10
         self.sequence = random.randint(0, 0xFFFFFFFF)
         self.sent_sequence = None
+        self.sent_operation = None
 
     def cmd_securecommand(self, args):
         '''securecommand command parser'''
@@ -80,7 +81,10 @@ class SecureCommandModule(mp_module.MPModule):
         ktype = "PUBLIC_KEYV1:"
         if not d.startswith(ktype):
             return None
-        return base64.b64decode(d[len(ktype):])
+        key = base64.b64decode(d[len(ktype):])
+        if len(key) != 32:
+            return None
+        return key
     
     def have_private_key(self):
         '''return true if we have a valid private key'''
@@ -96,8 +100,10 @@ class SecureCommandModule(mp_module.MPModule):
                 print("No session key")
                 raise Exception("No session key")
             d += self.session_key
+        sig = monocypher.signature_sign(private_key, d)
         self.sent_sequence = seq
-        return monocypher.signature_sign(private_key, d)
+        self.sent_operation = command
+        return sig
 
     def pad_data(self, data, dlen=220):
         '''pad data with 0x00 to given length'''
@@ -178,8 +184,10 @@ class SecureCommandModule(mp_module.MPModule):
                     return
                 print("Loaded key %s" % fname)
                 keys.append(k)
-        if len(keys) > 6:
-            print("Too many keys %u - max is 6" % len(keys))
+        # SECURE_COMMAND.data is 220 bytes for payload + 64-byte signature,
+        # leaving room for a 1-byte index and at most four 32-byte keys (193 <= 220).
+        if len(keys) > 4:
+            print("Too many keys %u - max is 4" % len(keys))
             return
         if len(keys) == 0:
             print("No keys found")
@@ -221,10 +229,14 @@ class SecureCommandModule(mp_module.MPModule):
     def mavlink_packet(self, m):
         '''handle an incoming mavlink packet'''
         if m.get_type() == "SECURE_COMMAND_REPLY":
-            if m.sequence != self.sent_sequence:
+            if self.sent_sequence is None or m.sequence != self.sent_sequence:
                 print("Invalid reply sequence")
                 return
-            m.sent_sequence = None
+            if m.operation != self.sent_operation:
+                print("Invalid reply operation")
+                return
+            self.sent_sequence = None
+            self.sent_operation = None
 
             if m.operation == mavutil.mavlink.SECURE_COMMAND_GET_SESSION_KEY:
                 if m.result == mavutil.mavlink.MAV_RESULT_ACCEPTED:
@@ -235,6 +247,9 @@ class SecureCommandModule(mp_module.MPModule):
 
             if m.operation == mavutil.mavlink.SECURE_COMMAND_GET_PUBLIC_KEYS:
                 if m.result == mavutil.mavlink.MAV_RESULT_ACCEPTED:
+                    if m.data_length < 1:
+                        print("No public keys returned")
+                        return
                     idx = m.data[0]
                     if idx >= len(self.public_keys):
                         print("Invalid key index %u" % idx)
@@ -244,10 +259,16 @@ class SecureCommandModule(mp_module.MPModule):
                     if numkeys == 0:
                         print("No public keys returned")
                         return
-                    for i in range(idx, numkeys):
-                        self.public_keys[i] = keys[32*i:32*(i+1)]
-                        keyfile = "public_key%u.dat" % i
-                        open(keyfile, "w").write("PUBLIC_KEYV1:" + base64.b64encode(self.public_keys[i]).decode('utf-8') + "\n")
+                    max_keys = len(self.public_keys) - idx
+                    if numkeys > max_keys:
+                        print("Truncating %u returned public keys to %u" % (numkeys, max_keys))
+                        numkeys = max_keys
+                    for i in range(numkeys):
+                        key_idx = idx + i
+                        self.public_keys[key_idx] = keys[32*i:32*(i+1)]
+                        keyfile = "public_key%u.dat" % key_idx
+                        with open(keyfile, "w") as f:
+                            f.write("PUBLIC_KEYV1:" + base64.b64encode(self.public_keys[key_idx]).decode('utf-8') + "\n")
                         print("Wrote %s" % keyfile)
                     print("Got public keys %u to %u" % (idx, numkeys+idx-1))
                 else:
