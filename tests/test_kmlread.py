@@ -34,7 +34,7 @@ def test_line_colour_is_rgb(tmp_path):
 def test_line_colour_in_3d_map(tmp_path):
     # the 3D map draws a KML line in the same colour as the 2D map
     from types import SimpleNamespace
-    from MAVProxy.modules.mavproxy_map3d import Map3DModule
+    from MAVProxy.modules.mavproxy_map3d import Map3DModule, make_settings
     path = tmp_path / "red.kml"
     path.write_text(KML)
     kml = kmlread.KMLRead(str(path))
@@ -45,6 +45,8 @@ def test_line_colour_in_3d_map(tmp_path):
     kml_mod = SimpleNamespace(map_objects={'kml': {'red line': line}})
     sent = []
     module = Map3DModule.__new__(Map3DModule)
-    module.map = SimpleNamespace(set_kml=sent.extend)
+    module.map3d_settings = make_settings()
+    module.map = SimpleNamespace(set_kml=sent.extend,
+                                 set_volumes=lambda *args: None)
     module.send_kml(kml_mod)
     assert sent[0][2] == (1.0, 0.0, 0.0)

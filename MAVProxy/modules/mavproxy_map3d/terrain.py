@@ -10,6 +10,7 @@ creation happens on the main GUI thread (drained via process()).
 import math
 import os
 import queue
+import itertools
 import threading
 import time
 import urllib.request
@@ -163,6 +164,251 @@ def sample_terrain(lat, lon, zoom=12, cache_only=False, timeout=30):
     return float(top * (1 - ty) + bot * ty)
 
 
+def overlay_actor(geometry, colour, opacity, lift):
+    '''a see-through surface over geometry, raised lift (world units)'''
+    mapper = vtk.vtkPolyDataMapper()
+    mapper.SetInputData(geometry)
+    mapper.ScalarVisibilityOff()
+    actor = vtk.vtkActor()
+    actor.SetMapper(mapper)
+    style_overlay(actor, colour, opacity, lift)
+    prop = actor.GetProperty()
+    # mostly ambient, so it reads as a tint, with enough diffuse for the
+    # slopes under it to show
+    prop.SetAmbient(0.55)
+    prop.SetDiffuse(0.45)
+    prop.SetSpecular(0.0)
+    prop.BackfaceCullingOff()
+    return actor
+
+
+def style_overlay(actor, colour, opacity, lift):
+    actor.SetPosition(0.0, 0.0, lift)
+    prop = actor.GetProperty()
+    prop.SetColor(*colour)
+    prop.SetOpacity(opacity)
+
+
+# seconds the new tops of volumes wait for the rest being cut before they
+# are shown anyway.  Shown together, a finer tile's top and the coarser one
+# cut back to make room for it arrive at once, with no doubled or missing
+# piece between
+ROOF_SETTLE = 1.0
+
+# metres by which a finer tile's box is grown when it is left out of the
+# top drawn over a coarser one: far too little to see
+COVER_MARGIN = 0.01
+
+
+def plane_clip(geometry, origin, normal, both=False):
+    '''the part of a surface on the side of an upright plane through an
+    east/north point which normal points to, and with both, the part on the
+    other side as well.  A plane clips exactly: where it crosses a triangle
+    the new points are interpolated along the triangle's edges, so they lie
+    on the surface'''
+    plane = vtk.vtkPlane()
+    plane.SetOrigin(origin[0], origin[1], 0.0)
+    plane.SetNormal(normal[0], normal[1], 0.0)
+    clipper = vtk.vtkClipPolyData()
+    clipper.SetInputData(geometry)
+    clipper.SetClipFunction(plane)
+    clipper.SetGenerateClippedOutput(both)
+    clipper.Update()
+    if both:
+        return (clipper.GetOutput(), clipper.GetClippedOutput())
+    return clipper.GetOutput()
+
+
+def append(pieces):
+    '''surfaces made one'''
+    pieces = [p for p in pieces if p.GetNumberOfCells()]
+    if not pieces:
+        return vtk.vtkPolyData()
+    if len(pieces) == 1:
+        return pieces[0]
+    appender = vtk.vtkAppendPolyData()
+    for piece in pieces:
+        appender.AddInputData(piece)
+    appender.Update()
+    return appender.GetOutput()
+
+
+def loop_triangles(loop):
+    '''an east/north loop split into triangles, each anticlockwise.  VTK can
+    leave part of a concave loop out without a word, as of a ring-shaped
+    sector with closely spaced points along its arcs: so the triangles'
+    area is checked against the loop's, and where some is lost, the loop is
+    split again about its own first point, which keeps more precision'''
+    triangles = _split_loop(loop, (0.0, 0.0))
+    want = loop_area(loop)
+    if want > 0.0 and abs(triangles_area(triangles) - want) > LOOP_AREA_SLACK * want:
+        again = _split_loop(loop, loop[0])
+        if abs(triangles_area(again) - want) < abs(triangles_area(triangles) - want):
+            triangles = again
+    return triangles
+
+
+# the share of a loop's area its triangles may differ by, as sliver
+# triangles along a straight run are dropped
+LOOP_AREA_SLACK = 1e-4
+
+
+def loop_area(loop):
+    '''the area inside an east/north loop'''
+    return 0.5 * abs(sum(loop[i - 1][0] * loop[i][1] - loop[i][0] * loop[i - 1][1]
+                         for i in range(len(loop))))
+
+
+def triangles_area(triangles):
+    return 0.5 * sum(abs((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]))
+                     for (a, b, c) in triangles)
+
+
+class CutNotWanted(Exception):
+    '''a cut being made is wanted no more'''
+
+
+def _split_loop(loop, origin):
+    '''loop_triangles(), with the loop's points taken about origin'''
+    (oe, on) = origin
+    points = vtk.vtkPoints()
+    for (e, n) in loop:
+        points.InsertNextPoint(e - oe, n - on, 0.0)
+    cells = vtk.vtkCellArray()
+    cells.InsertNextCell(len(loop), list(range(len(loop))))
+    polygon = vtk.vtkPolyData()
+    polygon.SetPoints(points)
+    polygon.SetPolys(cells)
+    splitter = vtk.vtkTriangleFilter()
+    splitter.SetInputData(polygon)
+    # with VTK's own tolerance, a concave loop can lose a large part
+    splitter.SetTolerance(1e-9)
+    splitter.Update()
+    out = splitter.GetOutput()
+    triangles = []
+    for i in range(out.GetNumberOfCells()):
+        ids = out.GetCell(i).GetPointIds()
+        if ids.GetNumberOfIds() != 3:
+            continue
+        (a, b, c) = [(p[0] + oe, p[1] + on) for p in
+                     (out.GetPoint(ids.GetId(j)) for j in range(3))]
+        cross = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+        if cross != 0.0:
+            triangles.append((a, b, c) if cross > 0 else (a, c, b))
+    return triangles
+
+
+def cut_to_loop(geometry, loop, alive=None):
+    '''the part of a surface inside an east/north loop, cut exactly along
+    it, whichever way it winds: the loop is split into triangles, and the
+    surface clipped to each by the planes through its sides.  Raises
+    CutNotWanted where alive is given, and says between triangles that the
+    cut is not wanted now'''
+    es = [e for (e, _) in loop]
+    ns = [n for (_, n) in loop]
+    # the box round the loop first, so each triangle has less to clip
+    for (origin, normal) in (((min(es), 0.0), (1.0, 0.0)),
+                             ((max(es), 0.0), (-1.0, 0.0)),
+                             ((0.0, min(ns)), (0.0, 1.0)),
+                             ((0.0, max(ns)), (0.0, -1.0))):
+        geometry = plane_clip(geometry, origin, normal)
+        if geometry.GetNumberOfCells() == 0:
+            return geometry
+    (x0, x1, y0, y1, _, _) = geometry.GetBounds()
+    pieces = []
+    for (a, b, c) in loop_triangles(loop):
+        if alive is not None and not alive():
+            raise CutNotWanted()
+        # a triangle of a loop spread over many tiles may miss this one
+        if (max(a[0], b[0], c[0]) < x0 or min(a[0], b[0], c[0]) > x1 or
+                max(a[1], b[1], c[1]) < y0 or min(a[1], b[1], c[1]) > y1):
+            continue
+        piece = geometry
+        for (p, q) in ((a, b), (b, c), (c, a)):
+            # the side of p->q the triangle is on: to its left
+            piece = plane_clip(piece, p, (p[1] - q[1], q[0] - p[0]))
+            if piece.GetNumberOfCells() == 0:
+                break
+        pieces.append(piece)
+    return append(pieces)
+
+
+def outside_box(geometry, box):
+    '''the part of a surface outside a (west, east, south, north) box,
+    clipped exactly: what is west of it, then what is left east of it, and
+    so on round'''
+    (w, e, s, n) = box
+    pieces = []
+    rest = geometry
+    for (origin, normal) in (((w, 0.0), (-1.0, 0.0)), ((e, 0.0), (1.0, 0.0)),
+                             ((0.0, s), (0.0, -1.0)), ((0.0, n), (0.0, 1.0))):
+        (outside, rest) = plane_clip(rest, origin, normal, both=True)
+        pieces.append(outside)
+        if rest.GetNumberOfCells() == 0:
+            break
+    return append(pieces)
+
+
+def loop_box(loop):
+    '''(west, east, south, north) of an east/north loop'''
+    es = [e for (e, _) in loop]
+    ns = [n for (_, n) in loop]
+    return (min(es), max(es), min(ns), max(ns))
+
+
+def boxes_meet(a, b):
+    return a[0] <= b[1] and a[1] >= b[0] and a[2] <= b[3] and a[3] >= b[2]
+
+
+def uncovered(geometry, covers):
+    '''a surface less the (west, east, south, north) boxes covers.  Each box
+    is grown by COVER_MARGIN, so where two meet no zero-width sliver is left
+    along the line between them'''
+    (x0, x1, y0, y1, _, _) = geometry.GetBounds()
+    for (cw, ce, cs, cn) in covers:
+        (cw, ce) = (cw - COVER_MARGIN, ce + COVER_MARGIN)
+        (cs, cn) = (cs - COVER_MARGIN, cn + COVER_MARGIN)
+        if cw <= x0 and ce >= x1 and cs <= y0 and cn >= y1:
+            return vtk.vtkPolyData()
+        if cw < x1 and ce > x0 and cs < y1 and cn > y0:
+            geometry = outside_box(geometry, (cw, ce, cs, cn))
+            if geometry.GetNumberOfCells() == 0:
+                break
+    return geometry
+
+
+def cut_roofs(geometry, wanted, alive=None):
+    '''({loop: (covers, surface, or None)}, loops whose cut failed) for the
+    top of each (loop, covers) of wanted over a surface, which is left
+    alone: the part of it inside the loop, less covers.  Uses only the VTK
+    objects it is given and makes, so it can run on a worker thread.  Where
+    alive is given and says the cuts are wanted no more, gives up, with
+    ({}, set())'''
+    bases = {}
+    cuts = {}
+    failed = set()
+    for (loop, covers) in wanted:
+        cuts[loop] = (covers, None)
+        try:
+            if covers not in bases:
+                bases[covers] = uncovered(geometry, covers)
+            base = bases[covers]
+            if base.GetNumberOfCells() == 0:
+                continue
+            surface = cut_to_loop(base, loop, alive)
+            if surface.GetNumberOfCells():
+                # cut loose from the filters which made it
+                roof = vtk.vtkPolyData()
+                roof.DeepCopy(surface)
+                cuts[loop] = (covers, roof)
+        except CutNotWanted:
+            return ({}, set())
+        except Exception:
+            # the rest are cut still
+            failed.add(loop)
+    return (cuts, failed)
+
+
 def lod_tile_set(g, z_fine, fx0, fx1, fy0, fy1, z_min, ring):
     '''nested quadtree LOD: fine tiles, then coarser rings. Returns set of (z,x,y)'''
     out = set((z_fine, x, y)
@@ -218,6 +464,8 @@ class Tile:
         self.geo = normals.GetOutput()
         self.locator = None
         bounds = self.geo.GetBounds()
+        # (west, east, south, north), east/north
+        self.extent = tuple(bounds[:4])
         self.z_min = bounds[4]
         self.z_max = bounds[5]
         self.tcoords = vtk.vtkFloatArray()
@@ -231,6 +479,20 @@ class Tile:
         self.apply_render_settings(brightness, shading, wireframe)
         self.tex_key = None     # currently applied drape key
         self.want_key = None    # most recently requested drape key
+        # see-through surfaces raised over this tile, as TerrainManager
+        # set_overlays() describes them, and the overlay each draws
+        self.overlay_actors = []
+        self.overlays_shown = []
+        # this tile's surface inside each loop, less covers: loop ->
+        # (covers, surface, or None): what a top is drawn from, however it
+        # is coloured or raised
+        self.cuts = {}
+        # the job cutting more, if one is, and a copy of the surface for it
+        # to cut; and the loops whose cut failed, so the coarser tile is left
+        # to draw their tops here
+        self.roof_job = None
+        self.cut_geo = None
+        self.failed_loops = set()
 
     def apply_render_settings(self, brightness, shading, wireframe):
         prop = self.actor.GetProperty()
@@ -247,12 +509,99 @@ class Tile:
         else:
             prop.SetRepresentationToSurface()
 
+    def overlays_over(self, boxed):
+        '''of boxed, (overlay, box of its loop) pairs, the overlays over
+        this tile'''
+        return [o for (o, box) in boxed if boxes_meet(box, self.extent)]
+
+    def cuts_wanted(self, overlays, covers_for):
+        '''(loop, covers) for each loop of overlays not yet cut for the
+        covers covers_for(loop) gives'''
+        wanted = []
+        for (_, _, loop, _, _) in overlays:
+            if loop in (w[0] for w in wanted):
+                continue
+            covers = covers_for(loop)
+            done = self.cuts.get(loop)
+            if done is None or done[0] != covers:
+                wanted.append((loop, covers))
+        return tuple(wanted)
+
+    def take_cuts(self, overlays, cuts):
+        '''keep cuts, with those still wanted by overlays'''
+        loops = set(o[2] for o in overlays)
+        self.cuts = dict((loop, cut) for (loop, cut) in self.cuts.items()
+                         if loop in loops)
+        self.cuts.update(cuts)
+
+    def show_overlays(self, ren, overlays, zexag):
+        '''put up a top for each of overlays whose loop is cut, in place of
+        those on show.  Cheap: it cuts nothing'''
+        self.remove_overlays(ren)
+        for overlay in overlays:
+            (_, agl, loop, colour, opacity) = overlay
+            surface = self.cuts.get(loop, (None, None))[1]
+            if surface is None:
+                continue
+            actor = overlay_actor(surface, colour, opacity, agl * zexag)
+            ren.AddActor(actor)
+            self.overlay_actors.append(actor)
+            self.overlays_shown.append(overlay)
+
+    def set_overlays(self, ren, overlays, zexag, covers=()):
+        '''raise a see-through copy of this tile for each overlay, cut to
+        the overlay's loop, here and now.  covers are the (west, east, south,
+        north) east/north boxes of the finer tiles over this one, which are
+        left out: there they draw the surface, and two see-through layers
+        would show as a darker band at each change of detail'''
+        covers = tuple(covers)
+        overlays = self.overlays_over([(o, loop_box(o[2])) for o in overlays])
+        wanted = self.cuts_wanted(overlays, lambda loop: covers)
+        self.take_cuts(overlays, cut_roofs(self.geo, wanted)[0])
+        self.show_overlays(ren, overlays, zexag)
+
+    def take_roofs(self):
+        '''the (overlay, actor) of each top on show, which this tile no
+        longer has'''
+        roofs = list(zip(self.overlays_shown, self.overlay_actors))
+        (self.overlay_actors, self.overlays_shown) = ([], [])
+        return roofs
+
+    def cut_geometry(self):
+        '''a copy of this tile's surface, made once, for a worker to cut
+        tops from while the renderer draws the tile.  Only one worker has it
+        at a time'''
+        if self.cut_geo is None:
+            points = vtk.vtkPoints()
+            points.DeepCopy(self.geo.GetPoints())
+            polys = vtk.vtkCellArray()
+            polys.DeepCopy(self.geo.GetPolys())
+            self.cut_geo = vtk.vtkPolyData()
+            self.cut_geo.SetPoints(points)
+            self.cut_geo.SetPolys(polys)
+        return self.cut_geo
+
+    def remove_overlays(self, ren):
+        for actor in self.overlay_actors:
+            ren.RemoveActor(actor)
+        (self.overlay_actors, self.overlays_shown) = ([], [])
+
+    def remove(self, ren):
+        ren.RemoveActor(self.actor)
+        self.remove_overlays(ren)
+
     def height_at(self, e, n):
         '''Return the rendered world Z at an east/north point, or None.'''
         if self.locator is None:
             self.locator = vtk.vtkStaticCellLocator()
             self.locator.SetDataSet(self.geo)
             self.locator.BuildLocator()
+            self.geo_bounds = self.geo.GetBounds()
+        # a point on the tile's edge, as its bounds give it, can fall just
+        # outside the mesh, whose points are rounded to single precision
+        (x0, x1, y0, y1) = self.geo_bounds[:4]
+        e = min(max(e, x0), x1)
+        n = min(max(n, y0), y1)
         intersections = vtk.vtkPoints()
         cell_ids = vtk.vtkIdList()
         margin = max(1000.0, self.z_max - self.z_min)
@@ -340,6 +689,10 @@ class TerrainManager:
         self.shading = shading
         self.wireframe = wireframe
         self.mesh_revision = 0
+        # the tiles finest first, as height_at() looks through them, and the
+        # mesh_revision they are for: sorting them for each of the many
+        # heights a draped line asks for was most of its time
+        self.tiles_by_detail = ([], None)
         self.g = GlobalGeodetic(True)
         self.tiles = {}                 # (z,x,y) -> Tile
         self.inflight = set()           # jobs queued/running
@@ -349,6 +702,7 @@ class TerrainManager:
         self.download_revision = mt.download_revision()
         self.redrape_pending = False
         self.last_tc = None
+        self._init_roofs()
         self.stop = False
         self.workers = [threading.Thread(target=self._worker, daemon=True)
                         for _ in range(6)]
@@ -363,24 +717,341 @@ class TerrainManager:
             tile.apply_render_settings(self.brightness, self.shading,
                                        self.wireframe)
 
+    def _init_roofs(self):
+        # see-through surfaces over the terrain, as set_overlays() takes
+        # them, each with the box round its loop
+        self.overlays = []
+        self.overlay_boxes = []
+        # tiles whose tops may need cutting again
+        self.overlay_due = set()
+        # cuts made and waiting to go up with the rest: tile key -> {loop:
+        # (covers, surface, or None)}, and since when any change has waited
+        self.roofs_ready = {}
+        self.roofs_since = None
+        # the (tile, overlay, actor) tops of tiles paged out, which stay up
+        # until the tops which take their place do; tile numbers each tile
+        # paged out
+        self.retiring = []
+        # a number for each job, and those whose results are still wanted
+        self.roof_jobs = itertools.count()
+        self.roof_jobs_live = set()
+        # the loops each job wanted is cutting
+        self.roof_job_loops = {}
+
+    def set_overlays(self, overlays):
+        '''overlays: (key, agl, loop, rgb, opacity) for each see-through
+        surface to draw agl metres above the terrain, inside loop, a list of
+        (east, north) points: the top of a volume whose ceiling is above the
+        terrain.  Returns whether anything changed'''
+        overlays = [(key, float(agl), tuple(tuple(p) for p in loop),
+                     tuple(colour), float(opacity))
+                    for (key, agl, loop, colour, opacity) in overlays]
+        if overlays == self.overlays:
+            return False
+        self.overlays = overlays
+        self.overlay_boxes = [(o, loop_box(o[2])) for o in overlays]
+        # at once, from what is cut already: the tops of overlays gone, such
+        # as volumes hidden, go, as the walls do, and those coloured or
+        # raised differently change.  Only new loops need cutting, on the
+        # workers
+        for tile in self.tiles.values():
+            tile.show_overlays(self.ren, tile.overlays_over(self.overlay_boxes),
+                               self.zexag)
+        self.retiring = self._match_retiring(overlays)
+        if not overlays:
+            # what is being cut, or was, is wanted no more.  A worker may
+            # have a tile's copy of its surface still: the next job has a
+            # copy of its own.  Those not yet begun let theirs go now
+            self.roof_jobs_live = set()
+            self.roof_job_loops = {}
+            self._drop_queued_cuts()
+            for tile in self.tiles.values():
+                tile.roof_job = None
+                tile.cut_geo = None
+                tile.cuts = {}
+                tile.failed_loops = set()
+            self.roofs_ready = {}
+            self._settled()
+        else:
+            # cuts not yet begun of loops gone, as of a volume hidden, are
+            # not made: their tiles are cut again for what is wanted now,
+            # rather than a new top there waiting for them
+            loops = set(o[2] for o in overlays)
+            for (key, number) in self._drop_queued_cuts(
+                    unwanted=lambda loop: loop not in loops):
+                self.roof_jobs_live.discard(number)
+                tile = self.tiles.get(key)
+                if tile is not None and tile.roof_job == number:
+                    tile.roof_job = None
+            # one a worker is making stops between triangles.  The worker
+            # may have the tile's copy of its surface a while yet: the next
+            # cut has a copy of its own
+            for tile in self.tiles.values():
+                number = tile.roof_job
+                if (number is not None and
+                        self.roof_job_loops.get(number, set()) - loops):
+                    self.roof_jobs_live.discard(number)
+                    tile.roof_job = None
+                    tile.cut_geo = None
+        self.overlay_due.update(self.tiles)
+        return True
+
+    def _match_retiring(self, overlays):
+        '''the tops of tiles paged out, each given to an overlay of its own
+        with its loop and height, or failing that its loop, and styled for
+        it; those with none of their own are taken down'''
+        tiles = {}
+        for (number, overlay, actor) in self.retiring:
+            tiles.setdefault(number, []).append((overlay, actor))
+        retiring = []
+        for (number, tops) in tiles.items():
+            free = list(overlays)
+            unmatched = []
+            for same_height in (True, False):
+                for (overlay, actor) in tops:
+                    match = None
+                    for candidate in free:
+                        if candidate[2] == overlay[2] and (
+                                candidate[1] == overlay[1] or
+                                not same_height):
+                            match = candidate
+                            break
+                    if match is None:
+                        unmatched.append((overlay, actor))
+                        continue
+                    free.remove(match)
+                    (_, agl, _, colour, opacity) = match
+                    style_overlay(actor, colour, opacity, agl * self.zexag)
+                    retiring.append((number, match, actor))
+                (tops, unmatched) = (unmatched, [])
+            for (_, actor) in tops:
+                self.ren.RemoveActor(actor)
+        return retiring
+
+    def _overlay_all(self):
+        '''after tiles come or go: what each covers of another changes'''
+        if self.overlays or self.retiring:
+            self.overlay_due.update(self.tiles)
+
+    def _page_out(self, key):
+        tile = self.tiles.pop(key)
+        # its tops stay up until those taking their place are cut
+        number = next(self.roof_jobs)
+        self.retiring.extend((number, overlay, actor)
+                             for (overlay, actor) in tile.take_roofs())
+        tile.remove(self.ren)
+        self.overlay_due.discard(key)
+        self.roofs_ready.pop(key, None)
+        self._settled()
+        # a job for it is not wanted, nor taken for one for a tile loaded
+        # in its place
+        if tile.roof_job is not None:
+            self.roof_jobs_live.discard(tile.roof_job)
+            self._drop_queued_cuts({tile.roof_job})
+
+    def _settled(self):
+        '''with nothing waiting, the next change waits its full time'''
+        if not self.roofs_ready and not self.retiring:
+            self.roofs_since = None
+
+    def _cut_roofs(self):
+        '''have the workers cut the tops of the tiles due them, one job a
+        tile at a time, and put the tops up once all of them are back.
+        Returns whether any went up or down'''
+        for key in list(self.overlay_due):
+            tile = self.tiles.get(key)
+            if tile is None:
+                self.overlay_due.discard(key)
+                continue
+            if tile.roof_job is not None:
+                continue        # looked at again when it is back
+            self.overlay_due.discard(key)
+            overlays = tile.overlays_over(self.overlay_boxes)
+            if not overlays:
+                self._drop_ready(key, tile)
+                continue
+            covers_for = self._covers_for(key, tile)
+            wanted = tile.cuts_wanted(overlays, covers_for)
+            ready = self.roofs_ready.get(key)
+            if ready is not None:
+                if (all(cut[0] == covers_for(loop)
+                        for (loop, cut) in ready.items()) and
+                        all(loop in ready for (loop, _) in wanted)):
+                    continue
+                # cut for finer tiles which have since come or gone
+                self._drop_ready(key, tile)
+                wanted = tile.cuts_wanted(overlays, covers_for)
+            if not wanted:
+                continue
+            job = next(self.roof_jobs)
+            tile.roof_job = job
+            self.roof_jobs_live.add(job)
+            self.roof_job_loops[job] = set(loop for (loop, _) in wanted)
+            jid = ("O",) + key
+            self.inflight.add(jid)
+            self.jobs.put(("overlay", jid, (key, job, wanted,
+                                            tile.cut_geometry())))
+        self._settled()
+        if not self.roofs_ready and not self.retiring:
+            return False
+        now = time.monotonic()
+        if self.roofs_since is None:
+            self.roofs_since = now
+        waiting = any(t.roof_job is not None for t in self.tiles.values())
+        if waiting and now - self.roofs_since < ROOF_SETTLE:
+            return False
+        for (key, cuts) in self.roofs_ready.items():
+            tile = self.tiles[key]
+            overlays = tile.overlays_over(self.overlay_boxes)
+            tile.take_cuts(overlays, cuts)
+            tile.show_overlays(self.ren, overlays, self.zexag)
+        for (_, _, actor) in self.retiring:
+            self.ren.RemoveActor(actor)
+        self.roofs_ready = {}
+        self.retiring = []
+        self.roofs_since = None
+        return True
+
+    def _drop_queued_cuts(self, numbers=None, unwanted=None):
+        '''take the cuts no worker has begun off the queue, with their copies
+        of a tile's surface: all of them, those of the job numbers given, or
+        those cutting a loop unwanted says is wanted no more.  Returns the
+        (key, job number) of each'''
+        def dropped(job):
+            if job[0] != "overlay":
+                return False
+            (_, number, wanted, _) = job[2]
+            if numbers is not None:
+                return number in numbers
+            if unwanted is not None:
+                return any(unwanted(loop) for (loop, _) in wanted)
+            return True
+        with self.jobs.mutex:
+            queued = list(self.jobs.queue)
+            self.jobs.queue.clear()
+            self.jobs.queue.extend(job for job in queued if not dropped(job))
+        gone = []
+        for job in queued:
+            if dropped(job):
+                self.inflight.discard(job[1])
+                self.roof_job_loops.pop(job[2][1], None)
+                gone.append(job[2][:2])
+        return gone
+
+    def _drop_ready(self, key, tile):
+        '''a tile's waiting cut is wanted no more.  Whether its loops' cuts
+        failed went with it: where it, or the cut the tile holds for a loop,
+        failed, the held one is made again.  Its surface is kept meanwhile,
+        as the top on show is drawn from it'''
+        ready = self.roofs_ready.pop(key, None)
+        for loop in ready or ():
+            held = tile.cuts.get(loop)
+            if held is not None and (loop in tile.failed_loops or
+                                     held[1] is None):
+                # covers of None suit no tiles, so it is cut again
+                tile.cuts[loop] = (None, held[1])
+
+    def _roofs_back(self, key, job, wanted, cuts, failed):
+        '''a worker has done job, cutting the (loop, covers) of wanted from a
+        tile, but for the loops failed; cuts is None where all of it
+        failed'''
+        tile = self.tiles.get(key)
+        self.roof_jobs_live.discard(job)
+        self.roof_job_loops.pop(job, None)
+        if tile is None or tile.roof_job != job:
+            return
+        tile.roof_job = None
+        loops = set(loop for (loop, _) in wanted)
+        if cuts is None:
+            cuts = dict((loop, (covers, None)) for (loop, covers) in wanted)
+            failed = loops
+        # a failed cut is not made again, only to fail again; and the
+        # coarser tile under it is left to draw its top there
+        before = tile.failed_loops
+        tile.failed_loops = (before - loops) | set(failed)
+        if tile.failed_loops != before:
+            self._overlay_all()
+        self.roofs_ready[key] = cuts
+        # the tops wanted may have changed while it was cut
+        self.overlay_due.add(key)
+
+    def _covers_for(self, key, tile):
+        '''a function giving, for a loop, the east/north boxes of the loaded
+        tiles finer than a tile which lie over it.  Only loaded ones: where a
+        finer tile is still on its way, or failed, or failed to have the
+        loop's top cut, the coarse one still draws the top'''
+        (x0, x1, y0, y1) = tile.extent
+        finer = []
+        for (other_key, other) in self.tiles.items():
+            if other_key[0] <= key[0]:
+                continue
+            (w, e, s, n) = other.extent
+            if w < x1 and e > x0 and s < y1 and n > y0:
+                finer.append((other.extent, other.failed_loops))
+        every = tuple(sorted(extent for (extent, _) in finer))
+        if not any(failed for (_, failed) in finer):
+            return lambda loop: every
+        return lambda loop: tuple(sorted(
+            extent for (extent, failed) in finer if loop not in failed))
+
+    def _covers(self, key, tile, loop=None):
+        return self._covers_for(key, tile)(loop)
+
+    def lowest_height(self, south, west, north, east):
+        '''the lowest rendered world Z of the tiles over a lat/lon box, or
+        None where none of them is loaded'''
+        lowest = None
+        for tile in self.tiles.values():
+            (w, s, e, n) = tile.bbox
+            if w > east or e < west or s > north or n < south:
+                continue
+            if lowest is None or tile.z_min < lowest:
+                lowest = tile.z_min
+        return lowest
+
     def _worker(self):
         while not self.stop:
             try:
                 kind, jid, payload = self.jobs.get(timeout=0.2)
             except queue.Empty:
                 continue
-            try:
-                if kind == "decode":
-                    (z, x, y) = payload
-                    self.results.put(("decode", jid, decode_terrain(z, x, y)))
-                elif kind == "texture":
-                    (_tilekey, _tkey, params, priority) = payload
-                    (vw, vs, ve, vn, img_zoom, tex_w) = params
-                    img = build_texture_image(self.mt, self.tex_lock,
-                                              vw, vs, ve, vn, img_zoom, tex_w,
-                                              priority)
-                    self.results.put(("texture", jid, (img, payload)))
-            except Exception as e:
+            self._do_job(kind, jid, payload)
+            # not kept while idle: it may be a copy of a tile's surface
+            payload = None
+
+    def _do_job(self, kind, jid, payload):
+        try:
+            if kind == "decode":
+                (z, x, y) = payload
+                self.results.put(("decode", jid, decode_terrain(z, x, y)))
+            elif kind == "texture":
+                (_tilekey, _tkey, params, priority) = payload
+                (vw, vs, ve, vn, img_zoom, tex_w) = params
+                img = build_texture_image(self.mt, self.tex_lock,
+                                          vw, vs, ve, vn, img_zoom, tex_w,
+                                          priority)
+                self.results.put(("texture", jid, (img, payload)))
+            elif kind == "overlay":
+                # VTK lets go of Python's lock while it cuts, so this does not
+                # hold up the main thread
+                (key, job, wanted, geometry) = payload
+                if job in self.roof_jobs_live:
+                    # given up on between triangles once not wanted, as
+                    # for a volume hidden or a tile paged out
+                    (cuts, failed) = cut_roofs(
+                        geometry, wanted,
+                        lambda: job in self.roof_jobs_live)
+                else:
+                    (cuts, failed) = ({}, set())    # not wanted now
+                self.results.put(("overlay", jid,
+                                  (key, job, wanted, cuts, failed)))
+        except Exception as e:
+            if kind == "overlay":
+                # no tops, rather than wait on them for ever
+                (key, job, wanted, _) = payload
+                self.results.put(("overlay", jid,
+                                  (key, job, wanted, None, None)))
+            else:
                 self.results.put(("error", jid, e))
 
     def focal_latlon(self, tc):
@@ -409,12 +1080,20 @@ class TerrainManager:
         '''Return rendered terrain world Z at lat/lon, preferring fine tiles.'''
         e, n, _ = enu(lat, lon, 0.0, self.lat0, self.lon0)
         lon = wrap_longitude(lon)
-        if lon == -180.0:
-            # the antimeridian is either tile's edge; 180 is the one tiles have
-            lon = 180.0
-        for key, tile in sorted(self.tiles.items(), reverse=True):
+        # the antimeridian is the edge of tiles either side, whichever way
+        # their bounds give it
+        seam = abs(lon) == 180.0
+        (tiles, revision) = self.tiles_by_detail
+        if revision != self.mesh_revision:
+            tiles = [tile for (_, tile) in
+                     sorted(self.tiles.items(), reverse=True)]
+            self.tiles_by_detail = (tiles, self.mesh_revision)
+        for tile in tiles:
             west, south, east, north = tile.bbox
-            if not (west <= lon <= east and south <= lat <= north):
+            if not south <= lat <= north:
+                continue
+            if not (west <= lon <= east or
+                    (seam and (west <= -180.0 or east >= 180.0))):
                 continue
             height = tile.height_at(e, n)
             if height is not None:
@@ -445,11 +1124,11 @@ class TerrainManager:
         removed_tile = False
         for key in list(self.tiles.keys()):
             if key not in want:
-                self.ren.RemoveActor(self.tiles[key].actor)
-                del self.tiles[key]
+                self._page_out(key)
                 removed_tile = True
         if removed_tile:
             self.mesh_revision += 1
+            self._overlay_all()
         # request textures for present tiles (at most one outstanding per tile),
         # nearest the camera first. The rank goes down to mp_tile so the imagery
         # queue is ordered too: several workers fetch tiles concurrently, so the
@@ -475,6 +1154,7 @@ class TerrainManager:
         start = time.monotonic()
         self.last_tc = tc
         changed = False
+        added_tile = False
         revision = self.mt.download_revision()
         if revision != self.download_revision:
             self.download_revision = revision
@@ -502,6 +1182,7 @@ class TerrainManager:
                 self.ren.AddActor(tile.actor)
                 self.mesh_revision += 1
                 changed = True
+                added_tile = True
             elif kind == "texture":
                 img, (tilekey, tkey, params, _priority) = payload
                 (vw, vs, ve, vn, img_zoom, tex_w) = params
@@ -509,6 +1190,8 @@ class TerrainManager:
                 if tile is not None and tkey == tile.want_key:
                     tile.apply_texture(img, vw, vs, ve, vn, tex_w, tkey)
                     changed = True
+            elif kind == "overlay":
+                self._roofs_back(*payload)
         # Do not let an old placeholder result restore tex_key after it is
         # invalidated. Wait for every old texture job, then request fresh ones.
         texture_inflight = any(jid[0] == "T" for jid in self.inflight)
@@ -518,10 +1201,15 @@ class TerrainManager:
             for tile in self.tiles.values():
                 tile.tex_key = None
             self.update(tc)
+        if added_tile:
+            # a new tile draws its tops, and leaves out of a coarser one's
+            # what it covers
+            self._overlay_all()
+        overlaid = self._cut_roofs()
         # after building new tiles, request their textures next update
         if changed and tc is not None:
             self.update(tc)
-        return changed
+        return changed or overlaid
 
     def shutdown(self):
         self.stop = True
