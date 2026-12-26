@@ -152,7 +152,8 @@ class ADSBModule(mp_module.MPModule):
                 valid_coords = flags & mavutil.mavlink.ADSB_FLAGS_VALID_COORDS
                 valid_alt = flags & mavutil.mavlink.ADSB_FLAGS_VALID_ALTITUDE
                 alt = state['altitude'] * 0.001
-                if GPI is None or not valid_coords or not valid_alt:
+                if (GPI is None or (GPI.lat == 0 and GPI.lon == 0) or
+                        not valid_coords or not valid_alt):
                     distance = "unknown"
                 else:
                     ours = (GPI.lat * 1.0e-7, GPI.lon * 1.0e-7, GPI.alt * 0.001)
