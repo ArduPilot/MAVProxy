@@ -222,6 +222,129 @@ class SecureCommandTests(unittest.TestCase):
         self.assertEqual(self.mod.sent_operation, mavlink2.SECURE_COMMAND_SET_PUBLIC_KEYS)
         self.assertEqual(self.mod.sequence, 101)
 
+    def test_set_config_rejects_payload_overflowing_220_bytes(self):
+        fake_monocypher = SimpleNamespace(signature_sign=mock.Mock(return_value=b"\xaa" * 64))
+        out = io.StringIO()
+
+        with mock.patch.object(mavproxy_SecureCommand, "monocypher", fake_monocypher, create=True):
+            with contextlib.redirect_stdout(out):
+                self.mod.cmd_setconfig(["A=" + ("x" * 155)])
+
+        self.assertIn("Config too long 157 bytes - max is 156", out.getvalue())
+        self.mod.master.mav.secure_command_send.assert_not_called()
+        fake_monocypher.signature_sign.assert_not_called()
+        self.assertIsNone(self.mod.sent_sequence)
+        self.assertIsNone(self.mod.sent_operation)
+        self.assertEqual(self.mod.sequence, 100)
+
+    def test_set_config_sends_156_byte_payload_and_reports_reply(self):
+        fake_sig = b"\xaa" * 64
+        fake_monocypher = SimpleNamespace(signature_sign=mock.Mock(return_value=fake_sig))
+        # Two entries joined by a single NUL separator total 156 bytes.
+        args = ["A=" + ("x" * 76), "B=" + ("y" * 75)]
+        expected_req = b"A=" + (b"x" * 76) + b"\x00B=" + (b"y" * 75)
+        self.assertEqual(len(expected_req), 156)
+
+        with mock.patch.object(mavproxy_SecureCommand, "monocypher", fake_monocypher, create=True):
+            self.mod.cmd_setconfig(args)
+
+        self.mod.master.mav.secure_command_send.assert_called_once()
+        call_args = self.mod.master.mav.secure_command_send.call_args.args
+        data_len, sig_len, data = call_args[4], call_args[5], call_args[6]
+        self.assertEqual(data_len, 156)
+        self.assertEqual(sig_len, 64)
+        self.assertEqual(len(data), 220)
+        self.assertEqual(data[:156], expected_req)
+        self.assertEqual(data[156:], fake_sig)
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.mod.mavlink_packet(
+                self._make_reply(100, mavlink2.SECURE_COMMAND_SET_REMOTEID_CONFIG, b"")
+            )
+        self.assertIn("Set config OK", out.getvalue())
+
+        self.mod.sent_sequence = 101
+        self.mod.sent_operation = mavlink2.SECURE_COMMAND_SET_REMOTEID_CONFIG
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.mod.mavlink_packet(
+                self._make_reply(
+                    101, mavlink2.SECURE_COMMAND_SET_REMOTEID_CONFIG, b"",
+                    result=mavlink2.MAV_RESULT_DENIED,
+                )
+            )
+        self.assertIn("Set config failed: %u" % mavlink2.MAV_RESULT_DENIED, out.getvalue())
+
+    def test_signature_sign_failure_leaves_pending_state_unset(self):
+        fake_monocypher = SimpleNamespace(
+            signature_sign=mock.Mock(side_effect=RuntimeError("signing failed"))
+        )
+
+        with mock.patch.object(mavproxy_SecureCommand, "monocypher", fake_monocypher, create=True):
+            with self.assertRaises(RuntimeError):
+                self.mod.cmd_getsessionkey()
+
+        self.mod.master.mav.secure_command_send.assert_not_called()
+        self.assertIsNone(self.mod.sent_sequence)
+        self.assertIsNone(self.mod.sent_operation)
+        self.assertEqual(self.mod.sequence, 100)
+
+    def test_malformed_session_key_reply_does_not_consume_sequence(self):
+        orig_key = bytes([0x22]) * 8
+        valid_key = bytes(range(1, 9))
+        self.mod.sent_sequence = 50
+        self.mod.sent_operation = mavlink2.SECURE_COMMAND_GET_SESSION_KEY
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.mod.mavlink_packet(
+                self._make_reply(50, mavlink2.SECURE_COMMAND_GET_SESSION_KEY, bytes(range(7)))
+            )
+        self.assertIn("Invalid session key length 7", out.getvalue())
+        self.assertEqual(self.mod.session_key, orig_key)
+        self.assertEqual(self.mod.sent_sequence, 50)
+        self.assertEqual(self.mod.sent_operation, mavlink2.SECURE_COMMAND_GET_SESSION_KEY)
+
+        self.mod.mavlink_packet(
+            self._make_reply(50, mavlink2.SECURE_COMMAND_GET_SESSION_KEY, valid_key)
+        )
+        self.assertEqual(self.mod.session_key, bytearray(valid_key))
+        self.assertIsNone(self.mod.sent_sequence)
+        self.assertIsNone(self.mod.sent_operation)
+
+    def test_malformed_public_key_reply_does_not_consume_sequence(self):
+        self.mod.sent_sequence = 51
+        self.mod.sent_operation = mavlink2.SECURE_COMMAND_GET_PUBLIC_KEYS
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.mod.mavlink_packet(
+                self._make_reply(51, mavlink2.SECURE_COMMAND_GET_PUBLIC_KEYS, bytes([0, 1, 2]))
+            )
+        self.assertIn("Invalid public keys payload length 3", out.getvalue())
+        self.assertIsNone(self.mod.public_keys[0])
+        self.assertEqual(self.mod.sent_sequence, 51)
+        self.assertEqual(self.mod.sent_operation, mavlink2.SECURE_COMMAND_GET_PUBLIC_KEYS)
+
+    def test_truncated_and_short_key_files_return_none(self):
+        bad_pub = os.path.join(self.tmpdir.name, "bad_pub.dat")
+        with open(bad_pub, "w") as f:
+            f.write("PUBLIC_KEYV1:abc\n")
+        self.assertIsNone(self.mod.read_public_key(bad_pub))
+
+        bad_priv = os.path.join(self.tmpdir.name, "bad_priv.dat")
+        with open(bad_priv, "w") as f:
+            f.write("PRIVATE_KEYV1:abc\n")
+        self.mod.SecureCommand_settings.private_keyfile = bad_priv
+        self.assertIsNone(self.mod.get_private_key())
+
+        short_priv = os.path.join(self.tmpdir.name, "short_priv.dat")
+        _write_key_file(short_priv, "PRIVATE_KEYV1:", bytes([0x11]) * 16)
+        self.mod.SecureCommand_settings.private_keyfile = short_priv
+        self.assertIsNone(self.mod.get_private_key())
+        self.assertFalse(self.mod.have_private_key())
+
 
 if __name__ == "__main__":
     unittest.main()
