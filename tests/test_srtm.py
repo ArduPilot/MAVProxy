@@ -1,5 +1,6 @@
 """Recovery of invalid terrain cache entries and atomic tile downloads."""
 import io
+import itertools
 import os
 from pathlib import Path
 import pickle
@@ -114,6 +115,77 @@ class SRTMCacheTests(unittest.TestCase):
             publish.assert_called_once()
         self.assertEqual(self.tilepath.read_bytes(), self.valid_zip)
         self.assertEqual(list(self.cachedir.glob('*.tmp')), [])
+
+
+class SRTMFileListTests(unittest.TestCase):
+    """A tile that is missing from the file list is only ocean if the list is complete."""
+    finland = (62, 25)
+    ocean = (0, -30)
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.cachedir = Path(directory.name)
+        self.downloader = srtm.SRTMDownloader(cachedir=str(self.cachedir))
+        for mapping in (srtm.childTileDownload, srtm.childFileListDownload):
+            patch = mock.patch.dict(mapping, clear=True)
+            patch.start()
+            self.addCleanup(patch.stop)
+        patch = mock.patch.object(srtm.mp_util, 'child_close_fds')
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def cache_file_list(self, max_lat, count):
+        tiles = ((lat, lon) for lat in range(-max_lat, max_lat) for lon in range(-180, 180)
+                 if (lat, lon) != self.ocean)
+        filelist = {tile: ('Eurasia/', 'tile.hgt.zip') for tile in itertools.islice(tiles, count)}
+        self.assertEqual(len(filelist), count)
+        Path(self.downloader.filelist_file).write_bytes(pickle.dumps(filelist))
+
+    def test_file_list_from_before_the_polar_tiles_is_fetched_again(self):
+        # about the size of the list when the server only had tiles up to 60 degrees
+        self.cache_file_list(max_lat=60, count=14600)
+        with mock.patch.object(self.downloader, 'createFileList') as create:
+            self.downloader.loadFileList()
+            create.assert_called_once_with()
+        # the altitude is unknown until then, not zero
+        self.assertEqual(self.downloader.getTile(*self.finland), 0)
+
+    def test_tile_missing_from_full_file_list_is_ocean(self):
+        self.cache_file_list(max_lat=84, count=23997)
+        with mock.patch.object(self.downloader, 'createFileList') as create:
+            self.downloader.loadFileList()
+            create.assert_not_called()
+        self.assertIsInstance(self.downloader.getTile(*self.ocean), srtm.SRTMOceanTile)
+
+    def listing(self, names):
+        links = ''.join('<a href="%s">%s</a>' % (name, name) for name in names)
+        return '<html><head><title>Index of /SRTM3</title></head><body>%s</body></html>' % links
+
+    def fetch_file_list(self, eurasia):
+        def fetch(url):
+            if url == '/SRTM3/':
+                return self.listing(['Africa/', 'Eurasia/'])
+            if url == '/SRTM3/Africa/':
+                return self.listing(['N00E009.hgt.zip'])
+            if isinstance(eurasia, Exception):
+                raise eurasia
+            return eurasia
+        with mock.patch.object(self.downloader, 'getURIWithRedirect', side_effect=fetch):
+            self.downloader.createFileListHTTP()
+
+    def test_incomplete_file_list_is_not_cached(self):
+        for failure in (None, OSError('timeout')):
+            with self.subTest(failure=failure):
+                self.fetch_file_list(failure)
+                self.assertFalse(os.path.exists(self.downloader.filelist_file))
+
+    def test_complete_file_list_is_cached(self):
+        self.fetch_file_list(self.listing(['N62E025.hgt.zip']))
+        with open(self.downloader.filelist_file, 'rb') as cached:
+            filelist = pickle.load(cached)
+        self.assertEqual(filelist[self.finland], ('Eurasia/', 'N62E025.hgt.zip'))
+        self.assertIn((0, 9), filelist)
 
 
 if __name__ == '__main__':
