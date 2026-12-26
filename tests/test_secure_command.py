@@ -306,6 +306,19 @@ class SecureCommandTests(unittest.TestCase):
         self.assertEqual(self.mod.sent_sequence, 50)
         self.assertEqual(self.mod.sent_operation, mavlink2.SECURE_COMMAND_GET_SESSION_KEY)
 
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.mod.mavlink_packet(
+                mavlink2.MAVLink_secure_command_reply_message(
+                    50, mavlink2.SECURE_COMMAND_GET_SESSION_KEY,
+                    mavlink2.MAV_RESULT_ACCEPTED, 8, []
+                )
+            )
+        self.assertIn("Invalid session key length 8", out.getvalue())
+        self.assertEqual(self.mod.session_key, orig_key)
+        self.assertEqual(self.mod.sent_sequence, 50)
+        self.assertEqual(self.mod.sent_operation, mavlink2.SECURE_COMMAND_GET_SESSION_KEY)
+
         self.mod.mavlink_packet(
             self._make_reply(50, mavlink2.SECURE_COMMAND_GET_SESSION_KEY, valid_key)
         )
@@ -323,6 +336,34 @@ class SecureCommandTests(unittest.TestCase):
                 self._make_reply(51, mavlink2.SECURE_COMMAND_GET_PUBLIC_KEYS, bytes([0, 1, 2]))
             )
         self.assertIn("Invalid public keys payload length 3", out.getvalue())
+        self.assertIsNone(self.mod.public_keys[0])
+        self.assertEqual(self.mod.sent_sequence, 51)
+        self.assertEqual(self.mod.sent_operation, mavlink2.SECURE_COMMAND_GET_PUBLIC_KEYS)
+
+        # data_length=225 satisfies (225 - 1) % 32 == 0, but exceeds the 220-byte data field.
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.mod.mavlink_packet(
+                mavlink2.MAVLink_secure_command_reply_message(
+                    51, mavlink2.SECURE_COMMAND_GET_PUBLIC_KEYS,
+                    mavlink2.MAV_RESULT_ACCEPTED, 225, [0] + [0x66] * 219
+                )
+            )
+        self.assertIn("Invalid public keys payload length 225", out.getvalue())
+        self.assertIsNone(self.mod.public_keys[0])
+        self.assertEqual(self.mod.sent_sequence, 51)
+        self.assertEqual(self.mod.sent_operation, mavlink2.SECURE_COMMAND_GET_PUBLIC_KEYS)
+
+        # data_length=1 with empty data must not raise IndexError before checking bounds.
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.mod.mavlink_packet(
+                mavlink2.MAVLink_secure_command_reply_message(
+                    51, mavlink2.SECURE_COMMAND_GET_PUBLIC_KEYS,
+                    mavlink2.MAV_RESULT_ACCEPTED, 1, []
+                )
+            )
+        self.assertIn("Invalid public keys payload length 1", out.getvalue())
         self.assertIsNone(self.mod.public_keys[0])
         self.assertEqual(self.mod.sent_sequence, 51)
         self.assertEqual(self.mod.sent_operation, mavlink2.SECURE_COMMAND_GET_PUBLIC_KEYS)

@@ -251,7 +251,7 @@ class SecureCommandModule(mp_module.MPModule):
                 return
 
             if m.operation == mavutil.mavlink.SECURE_COMMAND_GET_SESSION_KEY:
-                if m.result == mavutil.mavlink.MAV_RESULT_ACCEPTED and m.data_length != 8:
+                if m.result == mavutil.mavlink.MAV_RESULT_ACCEPTED and (m.data_length != 8 or m.data_length > len(m.data)):
                     print("Invalid session key length %u" % m.data_length)
                     return
 
@@ -260,11 +260,11 @@ class SecureCommandModule(mp_module.MPModule):
                     if m.data_length < 1:
                         print("No public keys returned")
                         return
+                    if m.data_length > len(m.data) or (m.data_length - 1) % 32 != 0:
+                        print("Invalid public keys payload length %u" % m.data_length)
+                        return
                     if m.data[0] >= len(self.public_keys):
                         print("Invalid key index %u" % m.data[0])
-                        return
-                    if (m.data_length - 1) % 32 != 0:
-                        print("Invalid public keys payload length %u" % m.data_length)
                         return
 
             self.sent_sequence = None
