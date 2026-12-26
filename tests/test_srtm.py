@@ -127,7 +127,7 @@ class SRTMFileListTests(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.cachedir = Path(directory.name)
         self.downloader = srtm.SRTMDownloader(cachedir=str(self.cachedir))
-        for mapping in (srtm.childTileDownload, srtm.childFileListDownload):
+        for mapping in (srtm.childTileDownload, srtm.childFileListDownload, srtm.fileListAttemptTime):
             patch = mock.patch.dict(mapping, clear=True)
             patch.start()
             self.addCleanup(patch.stop)
@@ -157,6 +157,26 @@ class SRTMFileListTests(unittest.TestCase):
             self.downloader.loadFileList()
             create.assert_not_called()
         self.assertIsInstance(self.downloader.getTile(*self.ocean), srtm.SRTMOceanTile)
+
+    def test_file_list_without_a_small_folder_is_fetched_again(self):
+        # the Misc folder has 46 of the 23997 tiles
+        self.cache_file_list(max_lat=84, count=23997 + 3 - 46)
+        with mock.patch.object(self.downloader, 'createFileList') as create:
+            self.downloader.loadFileList()
+            create.assert_called_once_with()
+
+    def test_failed_file_list_download_is_not_retried_immediately(self):
+        with mock.patch.object(srtm.multiproc, 'Process') as process, \
+                mock.patch.object(srtm.time, 'monotonic') as monotonic:
+            # the child process ends without writing a file list
+            process.return_value.is_alive.return_value = False
+            monotonic.return_value = 1000
+            for _ in range(5):
+                self.assertEqual(self.downloader.getTile(*self.finland), 0)
+            self.assertEqual(process.call_count, 1)
+            monotonic.return_value += srtm.FILELIST_RETRY_SECONDS
+            self.assertEqual(self.downloader.getTile(*self.finland), 0)
+            self.assertEqual(process.call_count, 2)
 
     def listing(self, names):
         links = ''.join('<a href="%s">%s</a>' % (name, name) for name in names)
