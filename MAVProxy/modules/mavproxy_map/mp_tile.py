@@ -263,6 +263,9 @@ class MPTile:
         self._download_active = set()
         self._download_running = 0
         self._download_revision = 0
+        # (revision, key, whether it arrived) of each tile whose download
+        # finished, lately
+        self._finished = collections.deque(maxlen=4096)
         self._download_lock = threading.Lock()
         self._loading = mp_icon('loading.jpg')
         self._unavailable = mp_icon('unavailable.jpg')
@@ -319,6 +322,38 @@ class MPTile:
         with self._download_lock:
             return self._download_revision
 
+    def still_pending(self, keys):
+        '''return those of the tile keys that are still waiting for download'''
+        with self._download_lock:
+            return set(key for key in keys if key in self._download_pending)
+
+    def downloaded(self, keys):
+        '''return those of the tile keys whose imagery is now in the cache
+        directory. A key no longer pending which is not here failed'''
+        return set(key for key in keys if os.path.exists(os.path.join(
+            self.cache_path, key[2], TileInfo(*key).path())))
+
+    def arrived_since(self, revision):
+        '''(revision now, keys of the tiles downloaded into the cache since
+        revision), as download_revision() gives them.  The keys are None
+        where so many have come since that the earliest are forgotten'''
+        return self._finished_since(revision, True)
+
+    def finished_since(self, revision):
+        '''as arrived_since(), but the keys of the tiles whose download
+        finished, whether they arrived or failed'''
+        return self._finished_since(revision, False)
+
+    def _finished_since(self, revision, arrived_only):
+        with self._download_lock:
+            finished = self._finished
+            if (len(finished) == finished.maxlen and
+                    revision < finished[0][0] - 1):
+                return (self._download_revision, None)
+            return (self._download_revision,
+                    set(key for (r, key, arrived) in finished
+                        if r > revision and (arrived or not arrived_only)))
+
     def _queue_download(self, key, tile_info, priority):
         '''queue one download while holding _download_lock'''
         pending = self._download_pending.get(key)
@@ -366,11 +401,12 @@ class MPTile:
                 self._download_active.add(tile_info.key())
             return tile_info
 
-    def _release_download(self, key):
+    def _release_download(self, key, arrived=False):
         with self._download_lock:
             self._download_active.discard(key)
             self._download_pending.pop(key, None)
             self._download_revision += 1
+            self._finished.append((self._download_revision, key, arrived))
 
     def downloader(self):
         '''a download thread: fetch tiles until there are none left to claim'''
@@ -381,8 +417,9 @@ class MPTile:
                 if tile_info is None:
                     retired = True
                     return
+                arrived = False
                 try:
-                    self.download_tile(tile_info)
+                    arrived = self.download_tile(tile_info)
                 except Exception as e:
                     # keep draining the queue. Deliberately not cached as
                     # unavailable: an error out here is a dropped connection or
@@ -392,7 +429,7 @@ class MPTile:
                         print("Failed %s: %s" %
                               (tile_info.url(self.service), str(e)))
                 finally:
-                    self._release_download(tile_info.key())
+                    self._release_download(tile_info.key(), arrived)
         finally:
             if not retired:
                 # died unexpectedly; give the slot back
@@ -400,7 +437,8 @@ class MPTile:
                     self._download_running -= 1
 
     def download_tile(self, tile_info):
-        '''fetch one tile into the cache directory'''
+        '''fetch one tile into the cache directory. Returns whether it put
+        imagery there'''
         time.sleep(self.tile_delay)
 
         url = tile_info.url(self.service)
@@ -427,9 +465,11 @@ class MPTile:
         except url_error as e:
             try:
                 if e.getcode() == 304:
-                    # cache hit; touch the file to reset its refresh time
+                    # cache hit; touch the file to reset its refresh time.
+                    # The imagery is there, as perhaps another MAVProxy
+                    # sharing the cache just put it there
                     pathlib.Path(path).touch()
-                    return
+                    return True
             except Exception:
                 pass
 
@@ -453,9 +493,19 @@ class MPTile:
         if md5 in BLANK_TILES:
             if self.debug:
                 print("blank tile %s" % url)
-                if key not in self._tile_cache:
-                    self._tile_cache[key] = self._unavailable
+            if key not in self._tile_cache:
+                self._tile_cache[key] = self._unavailable
+                while len(self._tile_cache) > self.cache_size:
+                    self._tile_cache.popitem(0)
             return
+
+        if cv2.imdecode(np.frombuffer(img, np.uint8), cv2.IMREAD_COLOR) is None:
+            # not an image after all: not cached, nor taken to have arrived,
+            # so a drape waiting for it shows what it has.  Not marked
+            # unavailable either, as the server may send it whole next time
+            if self.debug:
+                print("undecodable tile %s" % url)
+            return False
 
         mp_util.mkdir_p(os.path.dirname(path))
         # use a unique tmp name so concurrent downloaders (eg. two
@@ -466,7 +516,8 @@ class MPTile:
                 h.write(img)
             os.replace(tmppath, path)
         except OSError:
-            pass
+            return False
+        return True
 
     def start_download_thread(self):
         '''start the downloaders, up to download_threads of them'''
@@ -479,14 +530,17 @@ class MPTile:
             t.daemon = True
             t.start()
 
-    def load_tile_lowres(self, tile):
+    def load_tile_lowres(self, tile, covered=None):
         '''load a lower resolution tile from cache to fill in a
-        map while waiting for a higher resolution tile'''
+        map while waiting for a higher resolution tile.  If covered is a
+        dict, and one is found, it is given the tile's key, with the zoom
+        drawn from'''
         if tile.zoom == self.min_zoom:
             return None
 
-        # find the equivalent lower res tile
-        (lat, lon) = tile.coord()
+        # find the equivalent lower res tile, by tile number: worked out
+        # from the tile's corner, rounding can land it a row out
+        (x, y) = tile.tile
 
         width2 = TILES_WIDTH
         height2 = TILES_HEIGHT
@@ -498,15 +552,25 @@ class MPTile:
             if width2 == 0 or height2 == 0:
                 break
 
-            tile_info = self.coord_to_tile(lat, lon, zoom2)
+            shift = tile.zoom - zoom2
+            mask = (1 << shift) - 1
+            tile_info = TileInfo((x >> shift, y >> shift), zoom2,
+                                 tile.service,
+                                 offset=((x & mask) * width2,
+                                         (y & mask) * height2))
 
             # see if its in the tile cache
             key = tile_info.key()
-            if key in self._tile_cache:
-                img = self._tile_cache[key]
-                if np.array_equal(img, np.array(self._unavailable)):
+            # one lookup: a download thread may drop it from the cache
+            img = self._tile_cache.get(key)
+            if img is not None and np.array_equal(
+                    img, np.array(self._unavailable)):
+                if not os.path.exists(self.tile_to_path(tile_info)):
                     continue
-            else:
+                # it failed, but has been fetched since, by another
+                # instance sharing the cache: read it
+                img = None
+            if img is None:
                 path = self.tile_to_path(tile_info)
                 if not os.path.exists(path):
                     continue
@@ -532,28 +596,51 @@ class MPTile:
             except Exception:
                 return None
             # cv.Rectangle(scaled, (0,0), (255,255), (0,255,0), 1)
+            if covered is not None:
+                covered[tile.key()] = zoom2
             return scaled
         return None
 
-    def load_tile(self, tile, priority=0.0, download_queue=None):
+    def load_tile(self, tile, priority=0.0, download_queue=None, missing=None,
+                  covered=None):
         '''load a tile from cache or tile server. priority orders any download
-        this triggers, lowest first'''
+        this triggers, lowest first. If the tile has to be downloaded first, a
+        placeholder comes back and its key is added to the set missing; and
+        to the dict covered too, with the zoom drawn from, if the placeholder
+        is imagery of a lower zoom.  A tile which failed to download is not
+        fetched again, but is drawn with a placeholder too, so its key is
+        added to them just the same'''
 
-        # see if its in the tile cache
+        # see if its in the tile cache; one lookup, as a download thread may
+        # drop it from the cache
         key = tile.key()
-        if key in self._tile_cache:
-            img = self._tile_cache[key]
-            if np.array_equal(img, self._unavailable):
-                img = self.load_tile_lowres(tile)
+        img = self._tile_cache.get(key)
+        if img is not None:
+            if not np.array_equal(img, self._unavailable):
+                return img
+            if not os.path.exists(self.tile_to_path(tile)):
+                if missing is not None:
+                    missing.add(key)
+                img = self.load_tile_lowres(tile, covered)
                 if img is None:
-                    img = self._unavailable
-            return img
+                    return self._unavailable
+                return img
+            # it failed, but has been fetched since, by another instance
+            # sharing the cache: read it
+            self._tile_cache.pop(key, None)
 
         path = self.tile_to_path(tile)
         if not os.path.exists(path):
             ret = None
         else:
             ret = cv2.imread(path)
+            if ret is None:
+                # unreadable: fetch it again.  Removed, so downloaded() does
+                # not take it for imagery that arrived
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
         if ret is not None:
             # cv2.rectangle(ret, (0,0), (TILES_WIDTH-1,TILES_WIDTH-1), (255,0,0), 1)
             # if it is an old tile, then try to refresh
@@ -571,7 +658,9 @@ class MPTile:
             return ret
 
         if not self.download:
-            img = self.load_tile_lowres(tile)
+            if missing is not None:
+                missing.add(key)
+            img = self.load_tile_lowres(tile, covered)
             if img is None:
                 img = self._unavailable
             return img
@@ -581,8 +670,10 @@ class MPTile:
             self.start_download_thread()
         else:
             download_queue.append((key, tile, priority))
+        if missing is not None:
+            missing.add(key)
 
-        img = self.load_tile_lowres(tile)
+        img = self.load_tile_lowres(tile, covered)
         if img is None:
             img = self._loading
         return img
@@ -705,12 +796,17 @@ class MPTile:
         return ret
 
     def area_to_image(self, lat, lon, width, height, ground_width, zoom=None,
-                      ordered=True, priority=0.0):
+                      ordered=True, priority=0.0, missing=None, covered=None):
         '''return an RGB image for an area of land, with ground_width
         in meters, and width/height in pixels.
 
         lat/lon is the top left corner. The zoom level is chosen
         automatically.
+
+        If missing is a set, the keys of the tiles drawn with a placeholder
+        while they download are added to it; and if covered is a dict, those
+        of them drawn from imagery of a lower zoom are added to that, each
+        with the zoom drawn from.
 
         Tiles are composited at full tile resolution into a single mosaic
         which is then resized once to the requested size. Doing the resize
@@ -751,7 +847,8 @@ class MPTile:
         for (ix, iy, tinfo) in tiles:
             tile_img = self.load_tile(tinfo,
                                       tile_priority.get(tinfo.key(), priority),
-                                      download_queue=download_queue)
+                                      download_queue=download_queue,
+                                      missing=missing, covered=covered)
             loaded_tiles.append((ix, iy, tile_img))
         self.queue_downloads(download_queue)
         if self.tiles_pending() > 0:
