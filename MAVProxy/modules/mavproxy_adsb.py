@@ -236,7 +236,12 @@ class ADSBModule(mp_module.MPModule):
 
     def add_vehicle(self, state):
         '''handle an incoming vehicle packet'''
-        id = 'ADSB-' + str(state['ICAO_address'])
+        if state.get('emitter_type') == 255:
+            # object avoidance items are numbered from 0, so keep them apart
+            # from tracks with the same ICAO address
+            id = 'OA-' + str(state['ICAO_address'])
+        else:
+            id = 'ADSB-' + str(state['ICAO_address'])
         lat = state['lat']
         lon = state['lon']
         altitude_km = state['altitude']
