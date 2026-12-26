@@ -168,9 +168,17 @@ def show_attitude():
     SIEN = mlog.messages.get('SIEN',None)
     SIEA = mlog.messages.get('SIEA',None)
     GPS = mlog.messages.get('GPS',None)
-    SIVL = mlog.messages.get('SIVL',None)
     if SIGA is None or ATT is None or SIEN is None or GPS is None or SIEA is None:
         return
+    # the gimbal mode is in SIMO; logs from before March 2024 have it in SIVL
+    SIMO = mlog.messages.get('SIMO',None)
+    SIVL = mlog.messages.get('SIVL',None)
+    if SIMO is not None:
+        mode = "%u" % SIMO.Mode
+    elif SIVL is not None and getattr(SIVL, 'Mode', None) is not None:
+        mode = "%u" % SIVL.Mode
+    else:
+        mode = "?"
     from pymavlink.rotmat import Matrix3
     from pymavlink.rotmat import Vector3
     from math import radians, degrees
@@ -188,7 +196,7 @@ def show_attitude():
     title += " SIEN=(%.1f %.1f %.1f)" % (SIEN.R,SIEN.P,SIEN.Y)
 
     title += " GPS=(%.0fm spd=%.0fm/s)" % (GPS.Alt, GPS.Spd)
-    title += " M=%u FC=%u" % (SIVL.Mode, frame_counter)
+    title += " M=%s FC=%u" % (mode, frame_counter)
 
     im.set_title(title)
 
@@ -199,7 +207,7 @@ def show_attitude():
 while True:
     #time.sleep(0.01)
     if mlog is not None:
-        m = mlog.recv_match(type=['SITR','SIEN','SIGA','ATT','SIFC','GPS','SIVL'])
+        m = mlog.recv_match(type=['SITR','SIEN','SIGA','ATT','SIFC','GPS','SIVL','SIMO'])
         if m is None:
             print("EOF")
             break
@@ -231,5 +239,5 @@ while True:
             tmax = m.TMax
             tmin = m.TMin
             im.set_title("Range (%.1f %.1f) TV=%d t=%.1f" % (tmin, tmax, threshold_value, frame_counter/30.0))
-            print(m.TMin, m.TMax, threshold_value, vtime, frame_counter/30.0)
+            print(m.TMin, m.TMax, threshold_value, frame_counter/30.0)
 
