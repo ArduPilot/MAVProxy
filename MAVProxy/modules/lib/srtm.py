@@ -22,12 +22,17 @@ import zipfile
 import array
 import math
 import tempfile
+import time
 from MAVProxy.modules.lib import mp_util
 from MAVProxy.modules.lib import multiproc
 
 childTileDownload = {}
 childFileListDownload = {}
+fileListAttemptTime = {}
 filelistDownloadActive = 0
+
+# time to wait before asking the server for the file list again
+FILELIST_RETRY_SECONDS = 60
 
 class NoSuchTileError(Exception):
     """Raised when there is no tile for a region."""
@@ -108,7 +113,7 @@ class SRTMDownloader():
         # altitude of zero. The server has 23997 tiles (84S to 84N). Lists with
         # fewer entries are incomplete, or were cached before the server got
         # the tiles beyond 60 degrees latitude, and have to be fetched again.
-        self.min_filelist_len = 23900
+        self.min_filelist_len = 23960
         self.use_http = use_http
 
     def loadFileList(self):
@@ -140,6 +145,13 @@ class SRTMDownloader():
         global filelistDownloadActive
         mypid = os.getpid()
         if mypid not in childFileListDownload or not childFileListDownload[mypid].is_alive():
+            # getTile() gets here on every lookup until there is a file list,
+            # so don't ask the server again right after a failed attempt
+            now = time.monotonic()
+            last_attempt = fileListAttemptTime.get(self.filelist_file)
+            if last_attempt is not None and now - last_attempt < FILELIST_RETRY_SECONDS:
+                return
+            fileListAttemptTime[self.filelist_file] = now
             childFileListDownload[mypid] = multiproc.Process(target=self.createFileListHTTP)
             filelistDownloadActive = 1
             childFileListDownload[mypid].start()
