@@ -104,7 +104,11 @@ class SRTMDownloader():
         self.filename_regex = re.compile(
                 r"([NS])(\d{2})([EW])(\d{3})\.hgt\.zip")
         self.filelist_file = os.path.join(self.cachedir, "filelist_python")
-        self.min_filelist_len = 14500
+        # A tile that is not in a full file list is taken to be ocean, with an
+        # altitude of zero. The server has 23997 tiles (84S to 84N). Lists with
+        # fewer entries are incomplete, or were cached before the server got
+        # the tiles beyond 60 degrees latitude, and have to be fetched again.
+        self.min_filelist_len = 23900
         self.use_http = use_http
 
     def loadFileList(self):
@@ -223,12 +227,13 @@ class SRTMDownloader():
                 try:
                     data = self.getURIWithRedirect(url)
                 except Exception as ex:
+                    # don't cache an incomplete list, as the missing tiles
+                    # would be taken to be ocean
                     print("Failed to download %s : %s" % (url, ex))
-                    continue
+                    return
                 if data is None:
-                    if self.debug:
-                        print("Failed to list %s" % url)
-                    continue
+                    print("Failed to list %s" % url)
+                    return
                 parser = parseHTMLDirectoryListing()
                 parser.feed(data)
                 files = parser.getDirListing()
