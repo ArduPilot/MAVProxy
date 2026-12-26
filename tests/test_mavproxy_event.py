@@ -6,6 +6,7 @@ import json
 import lzma
 from pathlib import Path
 import tempfile
+import time
 import types
 import unittest
 
@@ -143,6 +144,15 @@ class ReceiveSequenceTest(unittest.TestCase):
     def test_reboot_detected_from_timestamps(self):
         self.seq.handle_event(event_msg(40, time_boot_ms=60000), 0)
         self.assertEqual(seqs(self.seq.handle_event(event_msg(0, time_boot_ms=2000), 0)), [0])
+
+    def test_resent_event_does_not_reset(self):
+        # a component which sends nothing else with a time since boot
+        self.seq.handle_event(event_msg(40, time_boot_ms=60000), 0)
+        self.seq.handle_event(event_msg(41, time_boot_ms=75000), 0)
+        # 40 re-sent for another GCS
+        self.assertEqual(self.seq.handle_event(event_msg(40, time_boot_ms=60000), 0), [])
+        self.assertEqual(self.seq.expected, 42)
+        self.assertEqual(self.rec.requests, [])
 
     def test_unavailable_events_skipped_past_held_event(self):
         self.seq.handle_event(event_msg(5), 0)
@@ -416,11 +426,79 @@ class EventModuleTest(unittest.TestCase):
         self.connect()
         self.boot_time(60000)
         sent = len(self.mpstate.mav.sent)
-        self.boot_time(1500)
+        for t in (1500, 1550, 1600):
+            self.boot_time(t)
         # after the reboot the sequence starts again, and the metadata
         # is asked for again in case the firmware changed
         self.module.mavlink_packet(event_msg(0, 0x0100000a, time_boot_ms=1600))
         self.assertEqual(self.lines(), ["Event: Fence enabled"] * 2)
+        self.module.idle_task()
+        self.assertIn(('COMMAND_LONG', 1, 1, mavproxy_event.MAV_CMD_REQUEST_MESSAGE,
+                       mavproxy_event.MAVLINK_MSG_ID_COMPONENT_INFORMATION), self.mpstate.mav.sent[sent:])
+
+    def test_events_before_reboot_noticed_are_shown(self):
+        self.module.mavlink_packet(event_msg(40, 0x0100000a, time_boot_ms=59000))
+        self.connect()
+        self.boot_time(60000)
+        # events from after a reboot can arrive before any other message
+        # does, and look like old ones
+        self.module.mavlink_packet(event_msg(0, 0x0100000a, time_boot_ms=2400))
+        self.module.mavlink_packet(event_msg(1, 0x0101000a, time_boot_ms=2450, log_levels=0x44, arguments=[3]))
+        self.assertEqual(self.lines(), ["Event: Fence enabled"])
+        for t in (2900, 2950, 3000):
+            self.boot_time(t)
+        self.assertEqual(self.lines(), ["Event: Fence enabled"] * 2 + ["Event: Failed to change to mode 3"])
+
+    def test_events_held_without_reboot_are_forgotten(self):
+        self.module.mavlink_packet(event_msg(40, 0x0100000a, time_boot_ms=59000))
+        self.connect()
+        self.boot_time(60000)
+        self.module.mavlink_packet(event_msg(3, 0x0100000a, time_boot_ms=2400))
+        sequence = self.module.components[(1, 1)].sequence
+        self.assertEqual(len(sequence.suspects), 1)
+        sequence.update(time.time() + mavproxy_event.SUSPECT_TIMEOUT)
+        self.assertEqual(sequence.suspects, [])
+
+    def test_lagging_link_is_not_a_reboot(self):
+        self.module.mavlink_packet(event_msg(40, 0x0100000a, time_boot_ms=59000))
+        self.connect()
+        sent = len(self.mpstate.mav.sent)
+        # two links, one 4s behind the other
+        for t in range(60000, 63000, 500):
+            self.boot_time(t)
+            self.boot_time(t - 4000)
+        # a copy of the event from the lagging link
+        self.module.mavlink_packet(event_msg(40, 0x0100000a, time_boot_ms=59000))
+        self.module.idle_task()
+        self.assertEqual(self.module.components[(1, 1)].sequence.expected, 41)
+        self.assertEqual(self.mpstate.mav.sent[sent:], [])
+        self.assertEqual(self.lines(), ["Event: Fence enabled"])
+
+    def test_copies_not_shown_again_after_reboot(self):
+        self.module.mavlink_packet(event_msg(40, 0x0100000a, time_boot_ms=59000))
+        self.connect()
+        self.boot_time(60000)
+        for t in (1500, 1550, 1600):
+            self.boot_time(t)
+        # an old copy, e.g. from a link which stopped and then resumed
+        self.module.mavlink_packet(event_msg(40, 0x0100000a, time_boot_ms=59000))
+        self.assertEqual(self.lines(), ["Event: Fence enabled"])
+
+    def test_reboot_during_download_finds_metadata_again(self):
+        self.module.mavlink_packet(event_msg(0, 0x0100000a, time_boot_ms=59000))
+        files = files_for(EVENTS_METADATA)
+        self.ftp.files[(1, 1)] = files
+        self.module.idle_task()
+        crc = mavproxy_event.metadata_crc(files["@SYS/general_metadata.json"])
+        self.module.mavlink_packet(component_information("mftp://@SYS/general_metadata.json", crc))
+        self.module.idle_task()
+        component = self.module.components[(1, 1)]
+        self.assertEqual(component.state, 'fetching')
+        self.boot_time(60000)
+        for t in (1500, 1550, 1600):
+            self.boot_time(t)
+        sent = len(self.mpstate.mav.sent)
+        self.ftp.complete()
         self.module.idle_task()
         self.assertIn(('COMMAND_LONG', 1, 1, mavproxy_event.MAV_CMD_REQUEST_MESSAGE,
                        mavproxy_event.MAVLINK_MSG_ID_COMPONENT_INFORMATION), self.mpstate.mav.sent[sent:])
