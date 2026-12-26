@@ -286,8 +286,20 @@ class ADSBModule(mp_module.MPModule):
                                                         (lat * 1e-7, lon * 1e-7),
                                                         threat_radius, (0, 255, 255), linewidth=1))
         else:  # the vehicle is in the dict
+            old_squawk = self.threat_vehicles[id].state.get('squawk')
             # update the dict entry
             self.threat_vehicles[id].update(state, self.get_time())
+            if emitter_type == 255 and squawk != old_squawk:
+                # object avoidance items are resent when their radius
+                # changes and their indexes are reused, so redraw the circle
+                for mp in self.module_matching('map*'):
+                    from MAVProxy.modules.mavproxy_map import mp_slipmap
+                    mp.map.remove_object(id+":circle")
+                    threat_radius = get_threat_radius(emitter_type, squawk)
+                    if threat_radius > 0:
+                        mp.map.add_object(mp_slipmap.SlipCircle(id+":circle", 3,
+                                                                (lat * 1e-7, lon * 1e-7),
+                                                                threat_radius, (0, 255, 255), linewidth=1))
 
         for mp in self.module_matching('map*'):
             # update the map, labelling alt above/below our alt

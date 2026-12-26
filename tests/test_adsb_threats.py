@@ -88,6 +88,15 @@ def test_oa_database_item_uses_its_radius(module_and_map):
     assert circle.radius == pytest.approx(1.5)
 
 
+def test_oa_database_item_radius_change_redraws_circle(module_and_map):
+    module, fake_map = module_and_map
+    module.add_vehicle(vehicle_state(3, 255, squawk=150, callsign="OA_DB"))
+    module.add_vehicle(vehicle_state(3, 255, squawk=600, callsign="OA_DB"))
+    assert fake_map.objects["ADSB-3:circle"].radius == pytest.approx(6.0)
+    module.add_vehicle(vehicle_state(3, 255, squawk=0, callsign="OA_DB"))
+    assert "ADSB-3:circle" not in fake_map.objects
+
+
 def test_aircraft_unchanged(module_and_map):
     module, fake_map = module_and_map
     icao = 0x406A3B
