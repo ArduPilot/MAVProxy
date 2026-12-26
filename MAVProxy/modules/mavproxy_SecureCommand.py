@@ -70,7 +70,13 @@ class SecureCommandModule(mp_module.MPModule):
         ktype = "PRIVATE_KEYV1:"
         if not d.startswith(ktype):
             return None
-        return base64.b64decode(d[len(ktype):])
+        try:
+            key = base64.b64decode(d[len(ktype):])
+        except ValueError:
+            return None
+        if len(key) != 32:
+            return None
+        return key
 
     def read_public_key(self, keyfile):
         '''read a public key, return 32 byte key or None'''
@@ -81,7 +87,10 @@ class SecureCommandModule(mp_module.MPModule):
         ktype = "PUBLIC_KEYV1:"
         if not d.startswith(ktype):
             return None
-        key = base64.b64decode(d[len(ktype):])
+        try:
+            key = base64.b64decode(d[len(ktype):])
+        except ValueError:
+            return None
         if len(key) != 32:
             return None
         return key
@@ -219,6 +228,11 @@ class SecureCommandModule(mp_module.MPModule):
             req += p.encode('utf-8')
             if i < len(args)-1:
                 req += bytearray([0])
+        # SECURE_COMMAND.data is 220 bytes for payload + 64-byte signature,
+        # leaving at most 156 bytes for UTF-8 config data.
+        if len(req) + 64 > 220:
+            print("Config too long %u bytes - max is 156" % len(req))
+            return
         sig = self.make_signature(self.sequence, mavutil.mavlink.SECURE_COMMAND_SET_REMOTEID_CONFIG, req)
         self.master.mav.secure_command_send(self.target_system, self.target_component,
                                             self.sequence, mavutil.mavlink.SECURE_COMMAND_SET_REMOTEID_CONFIG,
@@ -235,6 +249,24 @@ class SecureCommandModule(mp_module.MPModule):
             if m.operation != self.sent_operation:
                 print("Invalid reply operation")
                 return
+
+            if m.operation == mavutil.mavlink.SECURE_COMMAND_GET_SESSION_KEY:
+                if m.result == mavutil.mavlink.MAV_RESULT_ACCEPTED and m.data_length != 8:
+                    print("Invalid session key length %u" % m.data_length)
+                    return
+
+            if m.operation == mavutil.mavlink.SECURE_COMMAND_GET_PUBLIC_KEYS:
+                if m.result == mavutil.mavlink.MAV_RESULT_ACCEPTED:
+                    if m.data_length < 1:
+                        print("No public keys returned")
+                        return
+                    if m.data[0] >= len(self.public_keys):
+                        print("Invalid key index %u" % m.data[0])
+                        return
+                    if (m.data_length - 1) % 32 != 0:
+                        print("Invalid public keys payload length %u" % m.data_length)
+                        return
+
             self.sent_sequence = None
             self.sent_operation = None
 
@@ -247,13 +279,7 @@ class SecureCommandModule(mp_module.MPModule):
 
             if m.operation == mavutil.mavlink.SECURE_COMMAND_GET_PUBLIC_KEYS:
                 if m.result == mavutil.mavlink.MAV_RESULT_ACCEPTED:
-                    if m.data_length < 1:
-                        print("No public keys returned")
-                        return
                     idx = m.data[0]
-                    if idx >= len(self.public_keys):
-                        print("Invalid key index %u" % idx)
-                        return
                     keys = bytearray(m.data[1:m.data_length])
                     numkeys = len(keys) // 32
                     if numkeys == 0:
@@ -285,6 +311,12 @@ class SecureCommandModule(mp_module.MPModule):
                     print("Remove public keys OK")
                 else:
                     print("Remove public keys failed: %u" % m.result)
+
+            if m.operation == mavutil.mavlink.SECURE_COMMAND_SET_REMOTEID_CONFIG:
+                if m.result == mavutil.mavlink.MAV_RESULT_ACCEPTED:
+                    print("Set config OK")
+                else:
+                    print("Set config failed: %u" % m.result)
                     
 def init(mpstate):
     '''initialise module'''
