@@ -142,11 +142,28 @@ class ADSBModule(mp_module.MPModule):
             print("total threat count: %u  active threat count: %u" %
                   (len(self.threat_vehicles), len(self.active_threat_ids)))
 
+            # distance from our current position, if we have one
+            GPI = None
+            if self.master is not None:
+                GPI = self.master.messages.get("GLOBAL_POSITION_INT", None)
             for id in self.threat_vehicles.keys():
-                print("id: %s  distance: %.2f m callsign: %s  alt: %.2f" % (id,
-                                                                            self.threat_vehicles[id].distance,
-                                                                            self.threat_vehicles[id].state['callsign'],
-                                                                            self.threat_vehicles[id].state['altitude']))
+                state = self.threat_vehicles[id].state
+                flags = state.get('flags', 0)
+                valid_coords = flags & mavutil.mavlink.ADSB_FLAGS_VALID_COORDS
+                valid_alt = flags & mavutil.mavlink.ADSB_FLAGS_VALID_ALTITUDE
+                alt = state['altitude'] * 0.001
+                if (GPI is None or (GPI.lat == 0 and GPI.lon == 0) or
+                        not valid_coords or not valid_alt):
+                    distance = "unknown"
+                else:
+                    ours = (GPI.lat * 1.0e-7, GPI.lon * 1.0e-7, GPI.alt * 0.001)
+                    theirs = (state['lat'] * 1.0e-7, state['lon'] * 1.0e-7, alt)
+                    distance = "%.2f m" % sqrt(self.get_h_distance(ours, theirs)**2 +
+                                               self.get_v_distance(ours, theirs)**2)
+                print("id: %s  distance: %s callsign: %s  alt: %s" % (id,
+                                                                      distance,
+                                                                      state['callsign'],
+                                                                      "%.2f m" % alt if valid_alt else "unknown"))
         elif args[0] == "set":
             self.ADSB_settings.command(args[1:])
         else:
@@ -204,7 +221,7 @@ class ADSBModule(mp_module.MPModule):
 
         # math as per mavextra.distance_two()
         a = sin(0.5 * dLat)**2 + sin(0.5 * dLon)**2 * cos(lat1) * cos(lat2)
-        c = 2.0 * atan2(sqrt(a), sqrt(1.0 - a))
+        c = 2.0 * atan2(sqrt(a), sqrt(max(0.0, 1.0 - a)))
         return 6371 * 1000 * c
 
     def get_v_distance(self, latlonalt1, latlonalt2):
