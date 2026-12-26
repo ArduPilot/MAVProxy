@@ -84,7 +84,7 @@ def test_oa_database_item_uses_its_radius(module_and_map):
     module, fake_map = module_and_map
     # AP_OADatabase sends the item index as ICAO and the radius in cm as squawk
     module.add_vehicle(vehicle_state(3, 255, squawk=150, callsign="OA_DB"))
-    circle = fake_map.objects["ADSB-3:circle"]
+    circle = fake_map.objects["OA-3:circle"]
     assert circle.radius == pytest.approx(1.5)
 
 
@@ -92,9 +92,23 @@ def test_oa_database_item_radius_change_redraws_circle(module_and_map):
     module, fake_map = module_and_map
     module.add_vehicle(vehicle_state(3, 255, squawk=150, callsign="OA_DB"))
     module.add_vehicle(vehicle_state(3, 255, squawk=600, callsign="OA_DB"))
-    assert fake_map.objects["ADSB-3:circle"].radius == pytest.approx(6.0)
+    assert fake_map.objects["OA-3:circle"].radius == pytest.approx(6.0)
     module.add_vehicle(vehicle_state(3, 255, squawk=0, callsign="OA_DB"))
-    assert "ADSB-3:circle" not in fake_map.objects
+    assert "OA-3:circle" not in fake_map.objects
+
+
+def test_oa_database_item_keeps_drone_circle(module_and_map):
+    module, fake_map = module_and_map
+    # a drone track (ICAO in the OBC drone band) and an object avoidance
+    # item that happen to have the same number
+    module.add_vehicle(vehicle_state(3, 0, callsign="DRONE3"))
+    module.add_vehicle(vehicle_state(3, 255, squawk=150, callsign="OA_DB"))
+    module.add_vehicle(vehicle_state(3, 255, squawk=0, callsign="OA_DB"))
+    module.add_vehicle(vehicle_state(3, 0, callsign="DRONE3"))
+    assert fake_map.objects["ADSB-3:circle"].radius == pytest.approx(300)
+    assert "OA-3:circle" not in fake_map.objects
+    assert module.threat_vehicles["ADSB-3"].state["callsign"] == "DRONE3"
+    assert module.threat_vehicles["OA-3"].state["callsign"] == "OA_DB"
 
 
 def test_aircraft_unchanged(module_and_map):
