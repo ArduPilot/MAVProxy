@@ -1432,7 +1432,10 @@ def input_loop():
         try:
             line = mpstate.rl.input()
             mpstate.input_queue.put(line)
-        except (EOFError, IOError):
+        except EOFError:
+            mpstate.status.stop_event.set()
+        except IOError:
+            mpstate.status.exit_code = 1
             mpstate.status.stop_event.set()
 
 
@@ -1837,7 +1840,7 @@ if __name__ == '__main__':
             # interrupted interpreter shutdown joining a thread, which
             # is exactly where a stuck shutdown is likely to be
             restore_terminal()
-            os._exit(0)
+            os._exit(1)
         if not repeat:
             signal_state.shutdown_started = now
         mpstate.status.stop_event.set()

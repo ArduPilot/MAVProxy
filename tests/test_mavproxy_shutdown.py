@@ -474,6 +474,22 @@ class ShutdownTest(unittest.TestCase):
         self.read(0.1)
         self.assertIn(b'forcing an exit', self.output)
 
+    def test_log_file_error_exits_with_failure(self):
+        # the log file path is a directory, so it cannot be opened
+        with tempfile.TemporaryDirectory(prefix='mavproxy-shutdown-') as tmp:
+            result = subprocess.run(
+                [sys.executable, os.path.join(REPO, 'MAVProxy', 'mavproxy.py'),
+                 '--master=udpin:127.0.0.1:0',
+                 '--state-basedir=' + tmp,
+                 '--logfile=' + tmp,
+                 '--non-interactive'],
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT, cwd=tmp, timeout=60,
+                env=dict(os.environ, HOME=tmp, PYTHONPATH=REPO))
+        output = result.stdout.decode(errors='replace')
+        self.assertIn('ERROR: opening log file for writing', output)
+        self.assertEqual(result.returncode, 1, output)
+
 
 # with the writer leaving a queue as soon as it is empty, only a couple
 # of records go by before it turns to the other log; if it waited out
