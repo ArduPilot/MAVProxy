@@ -39,6 +39,7 @@ class MapModule(mp_module.MPModule):
         self.wp_display_loader = None
         self.fence_change_time = 0
         self.rally_change_time = 0
+        self.rally_loiter_rad = None
         self.terrain_contour_ids = []
         self.have_simstate = False
         self.have_vehicle = {}
@@ -1449,10 +1450,14 @@ Usage: map circle <radius> <colour>
                 self.display_fence()
 
     def check_redisplay_rallypoints(self):
-        # if the rallypoints have changed, redisplay
+        # if the rallypoints or the radius they are circled at have changed,
+        # redisplay
+        loiter_rad = self.get_mav_param('WP_LOITER_RAD')
         if (self.module('rally') and
-                self.rally_change_time != self.module('rally').last_change()):
+                (self.rally_change_time != self.module('rally').last_change() or
+                 self.rally_loiter_rad != loiter_rad)):
             self.rally_change_time = self.module('rally').last_change()
+            self.rally_loiter_rad = loiter_rad
             icon = self.map.icon('rallypoint.png')
             from MAVProxy.modules.mavproxy_map import mp_slipmap
             self.map.add_object(mp_slipmap.SlipClearLayer('RallyPoints'))
@@ -1474,8 +1479,6 @@ Usage: map circle <radius> <colour>
                     follow=False,
                     popup_menu=popup,
                 ))
-
-                loiter_rad = self.get_mav_param('WP_LOITER_RAD')
 
                 if self.map_settings.rallycircle:
                     self.map.add_object(mp_slipmap.SlipCircle(

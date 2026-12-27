@@ -190,3 +190,15 @@ def test_new_read_survives_older_completion_waiting_for_gui(backend):
     assert [event.get_arg('read_id') for event in results] == [1, 2]
     assert [event.get_arg('wploader').count() for event in results] == [0, 1]
     assert not backend.editor.reading_mission
+
+
+@pytest.mark.parametrize('kind, rad, command', [
+    (me_event.MEE_SET_WP_RAD, 90.0, ['set', 'WP_RADIUS', '90.0']),
+    # the CW box sends the radius with its sign changed
+    (me_event.MEE_SET_LOIT_RAD, -60.0, ['set', 'WP_LOITER_RAD', '-60.0']),
+])
+def test_radius_boxes_set_the_parameter(backend, kind, rad, command):
+    param = SimpleNamespace(cmd_param=mock.Mock())
+    backend.state.public_modules['param'] = param
+    backend.process(kind, rad=rad)
+    param.cmd_param.assert_called_once_with(command)
