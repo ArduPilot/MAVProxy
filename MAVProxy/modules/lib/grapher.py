@@ -856,7 +856,7 @@ class MavGraph(object):
         all_messages = {}
 
         while True:
-            msg = mlog.recv_match(type=self.msg_types)
+            msg = mlog.recv_match(type=self.msg_types | self.condition_types)
             if msg is None:
                 break
             mtype = msg.get_type()
@@ -934,6 +934,12 @@ class MavGraph(object):
             self.axes.append(1)
             self.first_only.append(False)
             self.units.append(None)
+
+        # messages used only by the condition have to be read as well, but
+        # they are not graphed
+        self.condition_types = set()
+        if self.condition:
+            self.condition_types = set(re.findall(re_caps, self.condition))
 
         timeshift = self.timeshift
 
