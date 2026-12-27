@@ -29,7 +29,8 @@ class generator(mp_module.MPModule):
                          "generator module",
                          ['status','set (LOGSETTING)'])
         self.console_row = 6
-        self.console.set_status('Generator', 'No generator messages', row=self.console_row)
+        self.status_text = 'No generator messages'
+        self.console.set_status('Generator', self.status_text, row=self.console_row)
         self.last_seen_generator_message = 0
         self.mpstate = mpstate
         self.last_set_interval_sent = 0
@@ -37,6 +38,10 @@ class generator(mp_module.MPModule):
     def usage(self):
         '''show help on command line options'''
         return "Usage: generator <status|set>"
+
+    def status(self):
+        '''returns information about module'''
+        return self.status_text
 
     def cmd_generator(self, args):
         '''control behaviour of the module'''
@@ -69,8 +74,7 @@ class generator(mp_module.MPModule):
                     except KeyError:
                         name = "UNKNOWN=%u" % (1<<i)
                     flags.append(name)
-            self.console.set_status(
-                'Generator',
+            self.status_text = (
                 'Generator: RPM:%u current:%u volts:%f flags:%s runtime:%u maint:%d' %
                 (m.generator_speed,
                  m.load_current,
@@ -78,8 +82,8 @@ class generator(mp_module.MPModule):
                  ",".join(flags),
                  m.runtime,
                  m.time_until_maintenance,
-                 ),
-                row=self.console_row)
+                 ))
+            self.console.set_status('Generator', self.status_text, row=self.console_row)
 
         now  = time.time()
         if now - self.last_seen_generator_message > 10:
