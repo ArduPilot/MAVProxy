@@ -1456,6 +1456,7 @@ def run_script(scriptfile):
         except mp_substitute.MAVSubstituteError as ex:
             print("Bad variable: %s" % str(ex))
             if mpstate.settings.script_fatal:
+                mpstate.status.exit_code = 1
                 sys.exit(1)
             continue
         if line.startswith('@'):

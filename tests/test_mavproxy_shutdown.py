@@ -462,6 +462,7 @@ class ShutdownTest(unittest.TestCase):
                       'MAVProxy to exit')
         self.read(0.1)
         self.assertIn(b'forcing an exit', self.output)
+        self.assertEqual(self.process.returncode, 1, self.output)
 
     def test_signal_after_the_grace_forces_an_exit(self):
         self.start(slow_unload=60)
@@ -473,6 +474,7 @@ class ShutdownTest(unittest.TestCase):
                       'MAVProxy to exit')
         self.read(0.1)
         self.assertIn(b'forcing an exit', self.output)
+        self.assertEqual(self.process.returncode, 1, self.output)
 
     def test_log_file_error_exits_with_failure(self):
         # the log file path is a directory, so it cannot be opened
@@ -482,6 +484,7 @@ class ShutdownTest(unittest.TestCase):
                  '--master=udpin:127.0.0.1:0',
                  '--state-basedir=' + tmp,
                  '--logfile=' + tmp,
+                 '--default-modules=',
                  '--non-interactive'],
                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT, cwd=tmp, timeout=60,
