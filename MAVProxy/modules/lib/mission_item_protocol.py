@@ -179,9 +179,10 @@ on'''
         return self.wploader_by_sysid[self.target_system]
 
     def good_item_num_to_manipulate(self, idx):
-        if idx > self.wploader.count():
-            return False
         if idx < 1:
+            return False
+        # waypoints are numbered from 0, so the last one is count-1
+        if self.item_num_to_offset(idx) >= self.wploader.count():
             return False
         return True
 
