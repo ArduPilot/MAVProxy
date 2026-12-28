@@ -705,14 +705,13 @@ class ConsoleModule(mp_module.MPModule):
                     linkline += "down"
                     fg = 'red'
                 else:
-                    packets_rcvd_percentage = 100
-                    if (m.mav_count+m.mav_loss) != 0: #avoid divide-by-zero
-                        packets_rcvd_percentage = (100.0 * m.mav_count) / (m.mav_count + m.mav_loss)
-
-                    linkbits = ["%u pkts" % m.mav_count,
-                                "%u lost" % m.mav_loss,
-                                "%.2fs delay" % linkdelay,
-                    ]
+                    fc = m.fc_loss
+                    reception = "FC n/a"
+                    linkbits = ["%u pkts" % m.mav_count]
+                    if fc.received:
+                        reception = "FC %.3f%%" % (100.0 - fc.percent())
+                        linkbits.append("%u lost" % fc.lost)
+                    linkbits.append("%.2fs delay" % linkdelay)
                     try:
                         if m.mav.signing.sig_count:
                             # other end is sending us signed packets
@@ -733,9 +732,7 @@ class ConsoleModule(mp_module.MPModule):
                         # mav.signing.sig_count probably doesn't exist
                         pass
 
-                    linkline += "OK {rcv_pct:.1f}% ({bits})".format(
-                        rcv_pct=packets_rcvd_percentage,
-                        bits=", ".join(linkbits))
+                    linkline += "OK %s (%s)" % (reception, ", ".join(linkbits))
 
                     if linkdelay > 1 and fg == 'dark green':
                         fg = 'orange'
