@@ -241,18 +241,19 @@ class SecureCommandTests(unittest.TestCase):
 
     def test_set_config_rejects_arg_without_equals(self):
         fake_monocypher = SimpleNamespace(signature_sign=mock.Mock(return_value=b"\xaa" * 64))
-        out = io.StringIO()
+        for args in (["NAME", "1"], ["A=1", "NAME", "1"]):
+            with self.subTest(args=args):
+                out = io.StringIO()
+                with mock.patch.object(mavproxy_SecureCommand, "monocypher", fake_monocypher, create=True):
+                    with contextlib.redirect_stdout(out):
+                        self.mod.cmd_setconfig(args)
 
-        with mock.patch.object(mavproxy_SecureCommand, "monocypher", fake_monocypher, create=True):
-            with contextlib.redirect_stdout(out):
-                self.mod.cmd_setconfig(["NAME", "1"])
-
-        self.assertIn("Usage: setconfig PARAM=VALUE...", out.getvalue())
-        self.mod.master.mav.secure_command_send.assert_not_called()
-        fake_monocypher.signature_sign.assert_not_called()
-        self.assertIsNone(self.mod.sent_sequence)
-        self.assertIsNone(self.mod.sent_operation)
-        self.assertEqual(self.mod.sequence, 100)
+                self.assertIn("Usage: setconfig PARAM=VALUE...", out.getvalue())
+                self.mod.master.mav.secure_command_send.assert_not_called()
+                fake_monocypher.signature_sign.assert_not_called()
+                self.assertIsNone(self.mod.sent_sequence)
+                self.assertIsNone(self.mod.sent_operation)
+                self.assertEqual(self.mod.sequence, 100)
 
     def test_set_config_sends_156_byte_payload_and_reports_reply(self):
         fake_sig = b"\xaa" * 64
