@@ -261,8 +261,11 @@ class ShutdownTest(unittest.TestCase):
                     def child_task(self):
                         signal.signal(signal.SIGINT, signal.SIG_IGN)
                         signal.signal(signal.SIGTERM, signal.SIG_IGN)
-                        with open(os.path.join(os.environ['SLOW_MARKERS'], 'console-ready'), 'w') as marker:
+                        ready = os.path.join(os.environ['SLOW_MARKERS'], 'console-ready')
+                        with open(ready + '.tmp', 'w') as marker:
                             marker.write(str(os.getpid()))
+                        # renamed once written, so the test never reads it empty
+                        os.rename(ready + '.tmp', ready)
                         time.sleep(60)
 
                 class ConsoleModule(mp_module.MPModule):
