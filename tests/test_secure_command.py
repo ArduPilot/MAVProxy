@@ -114,6 +114,8 @@ class SecureCommandTests(unittest.TestCase):
 
         self.assertIn("No public keys returned", out.getvalue())
         self.assertIsNone(self.mod.public_keys[0])
+        self.assertEqual(self.mod.sent_sequence, 5)
+        self.assertEqual(self.mod.sent_operation, mavlink2.SECURE_COMMAND_GET_PUBLIC_KEYS)
 
     def test_get_public_keys_nonzero_index_maps_keys_from_start_of_payload(self):
         keys = [bytes([0x30 + i]) * 32 for i in range(4)]
@@ -231,6 +233,21 @@ class SecureCommandTests(unittest.TestCase):
                 self.mod.cmd_setconfig(["A=" + ("x" * 155)])
 
         self.assertIn("Config too long 157 bytes - max is 156", out.getvalue())
+        self.mod.master.mav.secure_command_send.assert_not_called()
+        fake_monocypher.signature_sign.assert_not_called()
+        self.assertIsNone(self.mod.sent_sequence)
+        self.assertIsNone(self.mod.sent_operation)
+        self.assertEqual(self.mod.sequence, 100)
+
+    def test_set_config_rejects_arg_without_equals(self):
+        fake_monocypher = SimpleNamespace(signature_sign=mock.Mock(return_value=b"\xaa" * 64))
+        out = io.StringIO()
+
+        with mock.patch.object(mavproxy_SecureCommand, "monocypher", fake_monocypher, create=True):
+            with contextlib.redirect_stdout(out):
+                self.mod.cmd_setconfig(["NAME", "1"])
+
+        self.assertIn("Usage: setconfig PARAM=VALUE...", out.getvalue())
         self.mod.master.mav.secure_command_send.assert_not_called()
         fake_monocypher.signature_sign.assert_not_called()
         self.assertIsNone(self.mod.sent_sequence)
@@ -364,6 +381,17 @@ class SecureCommandTests(unittest.TestCase):
                 )
             )
         self.assertIn("Invalid public keys payload length 1", out.getvalue())
+        self.assertIsNone(self.mod.public_keys[0])
+        self.assertEqual(self.mod.sent_sequence, 51)
+        self.assertEqual(self.mod.sent_operation, mavlink2.SECURE_COMMAND_GET_PUBLIC_KEYS)
+
+        # Out-of-range key index (10 >= len(self.public_keys)) must be rejected.
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.mod.mavlink_packet(
+                self._make_reply(51, mavlink2.SECURE_COMMAND_GET_PUBLIC_KEYS, bytes([10]) + bytes([0x66]) * 32)
+            )
+        self.assertIn("Invalid key index 10", out.getvalue())
         self.assertIsNone(self.mod.public_keys[0])
         self.assertEqual(self.mod.sent_sequence, 51)
         self.assertEqual(self.mod.sent_operation, mavlink2.SECURE_COMMAND_GET_PUBLIC_KEYS)

@@ -222,6 +222,10 @@ class SecureCommandModule(mp_module.MPModule):
         if len(args) < 1:
             print("Usage: setconfig PARAM=VALUE...")
             return
+        for p in args:
+            if "=" not in p:
+                print("Usage: setconfig PARAM=VALUE...")
+                return
         req = bytearray()
         for i in range(len(args)):
             p = args[i]
