@@ -75,7 +75,7 @@ class generator(mp_module.MPModule):
                         name = "UNKNOWN=%u" % (1<<i)
                     flags.append(name)
             self.status_text = (
-                'Generator: RPM:%u current:%u volts:%f flags:%s runtime:%u maint:%d' %
+                'Generator: RPM:%u current:%.1f volts:%f flags:%s runtime:%u maint:%d' %
                 (m.generator_speed,
                  m.load_current,
                  m.bus_voltage,
