@@ -103,6 +103,8 @@ class MavGraph(object):
         self.mav_list = []
         self.fields = []
         self.condition = None
+        self.source_system = None
+        self.source_component = None
         self.xaxis = None
         self.marker = None
         self.linestyle = None
@@ -234,6 +236,16 @@ class MavGraph(object):
     def set_condition(self, condition):
         '''set graph condition'''
         self.condition = condition
+
+    def set_source_filter(self, system, component):
+        '''restrict telemetry plots to a MAVLink system and/or component'''
+        self.source_system = system
+        self.source_component = component
+
+    def _filter_source(self, mlog):
+        # DataFlash messages have no MAVLink header.
+        return (isinstance(mlog, mavutil.mavfile) and
+                (self.source_system is not None or self.source_component is not None))
 
     def set_xaxis(self, xaxis):
         '''set graph xaxis'''
@@ -704,7 +716,7 @@ class MavGraph(object):
 
         any_data_labels = any(labels_by_axis.get(n) for n in self.ax_by_num)
 
-        if self.show_flightmode != 0:
+        if self.show_flightmode != 0 and self.modes_plotted:
             mode_patches = []
             for mode in self.modes_plotted.keys():
                 (color, alpha) = self.modes_plotted[mode]
@@ -804,6 +816,10 @@ class MavGraph(object):
     def process_mav(self, mlog, flightmode_selections):
         '''process one file'''
         self.vars = {}
+        filter_source = self._filter_source(mlog)
+        if filter_source:
+            # The log-wide flight modes can belong to another vehicle.
+            flightmode_selections = []
         idx = 0
         all_false = True
         for s in flightmode_selections:
@@ -859,6 +875,12 @@ class MavGraph(object):
             msg = mlog.recv_match(type=self.msg_types)
             if msg is None:
                 break
+            # Filter before updating the messages used in expressions and conditions.
+            if filter_source:
+                if self.source_system is not None and msg.get_srcSystem() != self.source_system:
+                    continue
+                if self.source_component is not None and msg.get_srcComponent() != self.source_component:
+                    continue
             mtype = msg.get_type()
             if not mtype in all_messages or not isinstance(all_messages[mtype],dict):
                 all_messages[mtype] = msg
@@ -940,6 +962,10 @@ class MavGraph(object):
         for fi in range(0, len(self.mav_list)):
             mlog = self.mav_list[fi]
             self.process_mav(mlog, flightmode_selections)
+
+        # Hide the overlay only after other logs have used their mode selections.
+        if any(self._filter_source(mlog) for mlog in self.mav_list):
+            self.flightmode_list = []
 
 
     def show(self, lenmavlist, block=True, xlim_pipe=None, output=None):
