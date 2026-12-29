@@ -3,6 +3,27 @@
 from MAVProxy.modules.lib import mp_util
 
 
+def test_position_before_first_fix():
+    assert str(mp_util.mp_position()) == (
+        "N/A satellites age=N/A lat=N/A lon=N/A alt=N/A spd=N/A course=N/A")
+
+
+def test_position_partial_and_complete(monkeypatch):
+    monkeypatch.setattr(mp_util.time, 'time', lambda: 101.5)
+    position = mp_util.mp_position()
+    position.timestamp = 100
+    position.num_sats = 8
+    position.latitude = 0
+    position.longitude = -35.25
+    position.altitude = 10.5
+    prefix = "8 satellites age=1.5s lat=0.000000000 lon=-35.250000000 alt=10.500 m"
+    assert str(position) == prefix + " spd=N/A course=N/A"
+
+    position.ground_speed = 0
+    position.ground_course = 90
+    assert str(position) == prefix + " spd=0.00 m/s course=90.00 deg"
+
+
 def test_degrees_to_dms():
     assert mp_util.degrees_to_dms(-35.363262) == u'-35\u00b021\'47.74"'
     assert mp_util.degrees_to_dms(149.165238) == u'149\u00b009\'54.86"'

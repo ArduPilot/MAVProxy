@@ -1020,11 +1020,18 @@ class mp_position(object):
         self.num_sats = None
 
     def __str__(self):
-        return "%u satellites age=%.1fs lat=%.9f lon=%.9f alt=%.3f m spd=%.2f m/s course=%.2f deg" % (
-            self.num_sats,
-            time.time() - self.timestamp,
-            self.latitude, self.longitude, self.altitude,
-            self.ground_speed, self.ground_course)
+        def field(value, fmt):
+            return "N/A" if value is None else fmt % value
+
+        age = None if self.timestamp is None else time.time() - self.timestamp
+        return "%s satellites age=%s lat=%s lon=%s alt=%s spd=%s course=%s" % (
+            field(self.num_sats, "%u"),
+            field(age, "%.1fs"),
+            field(self.latitude, "%.9f"),
+            field(self.longitude, "%.9f"),
+            field(self.altitude, "%.3f m"),
+            field(self.ground_speed, "%.2f m/s"),
+            field(self.ground_course, "%.2f deg"))
 
 def get_gps_time(tnow):
     '''return gps_week and gps_week_ms for current unix time in seconds'''
