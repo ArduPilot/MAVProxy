@@ -7,10 +7,11 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+import xml.etree.ElementTree as ET
 
 from MAVProxy.modules.lib.video_telemetry import (
     UUID, FlatElevation, Sample, TelemetryAlignment, VideoIndex, ViewProjection, attitude, camera_pose,
-    image_pixel, image_rect, packet_nals, position, sei_records, unhex)
+    image_pixel, image_rect, packet_data, packet_nals, position, sei_records, unhex)
 
 
 def record():
@@ -168,6 +169,15 @@ class TelemetryTests(unittest.TestCase):
         value = '\n00000000: 0001 0203 0405 0607 0809 0a0b 0c0d 0e0f  ................\n00000010: 10                                       .\n'
         self.assertEqual(unhex(value), bytes(range(17)))
         self.assertEqual(unhex(value.replace('\n', ' ')), bytes(range(17)))
+
+    def test_packet_data_with_side_data(self):
+        dump = '\n00000000: 0000 0001 09f0                            ......\n'
+        side = '<side_data_list><side_data side_data_type="MPEGTS Stream ID"/></side_data_list>'
+        for xml in (f'<packet data="{dump}">{side}</packet>',
+                    f'<packet>{side}\n data="{dump}"</packet>'):
+            self.assertEqual(packet_data(ET.fromstring(xml)), b'\0\0\0\1\x09\xf0')
+        self.assertEqual(packet_data(ET.fromstring(f'<packet>{side}</packet>')), b'')
+        self.assertEqual(packet_data(ET.fromstring(f'<packet>{side} note="{dump}"</packet>')), b'')
 
     def test_pose_and_missing_sources(self):
         rec = record()
