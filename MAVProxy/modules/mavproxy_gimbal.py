@@ -24,7 +24,7 @@ class GimbalModule(mp_module.MPModule):
             'gimbal',
             self.cmd_gimbal,
             "gimbal link control",
-            ['<rate|angle|roi|roivel|mode|status|set>'])
+            ['<rate|angle|roi|mode|status|set>'])
         if mp_util.has_wxpython:
             self.menu = MPMenuSubMenu('Mount',
                                       items=[MPMenuItem('GPS targeting Mode', 'GPS Mode', '# gimbal mode gps'),
@@ -59,7 +59,7 @@ class GimbalModule(mp_module.MPModule):
 
     def cmd_gimbal(self, args):
         '''control gimbal'''
-        usage = 'Usage: gimbal <rate|angle|roi|roivel|mode|status>'
+        usage = 'Usage: gimbal <rate|angle|roi|mode|status|set>'
         if len(args) == 0:
             print(usage)
             return
@@ -77,9 +77,6 @@ class GimbalModule(mp_module.MPModule):
             self.send_rates = False
         elif args[0] == 'status':
             self.cmd_gimbal_status(args[1:])
-        elif args[0] == 'roivel':
-            self.cmd_gimbal_roi_vel(args[1:])
-            self.send_rates = False
         elif args[0] == "set":
             self.gimbal_settings.command(args[1:])
         else:
@@ -145,39 +142,6 @@ class GimbalModule(mp_module.MPModule):
             int(latlon[0]*1e7), # lat
             int(latlon[1]*1e7), # lon
             mavutil.mavlink.MAV_MOUNT_MODE_GPS_POINT) # param7
-
-    def cmd_gimbal_roi_vel(self, args):
-        '''control roi position and velocity'''
-        if len(args) != 0 and len(args) != 3 and len(args) != 6:
-            print("usage: gimbal roivel [VEL_NORTH VEL_EAST VEL_DOWN] [ACC_NORTH ACC_EASY ACC_DOWN]")
-            return
-        latlon = None
-        vel = [0,0,0]
-        acc = [0,0,0]
-        if (len(args) >= 3):
-            vel[0:3] = args[0:3]
-        if (len(args) == 6):
-            acc[0:3] = args[3:6]
-        latlon = self.mpstate.click_location
-        if latlon is None:
-            print("No map click position available")
-            latlon = (0,0,0)
-        self.master.mav.set_roi_global_int_send(0, #time_boot_ms
-            1, #target_system
-            1, #target_component
-            mavutil.mavlink.MAV_FRAME_GLOBAL_RELATIVE_ALT_INT,
-            0, #type_mask
-            0, #roi_index
-            0, #timeout_ms
-            int(latlon[0]*1e7), #lat int
-            int(latlon[1]*1e7), #lng int
-            float(0),       #alt
-            float(vel[0]), #vx
-            float(vel[1]), #vy
-            float(vel[2]), #vz
-            float(acc[0]), #ax
-            float(acc[1]), #ay
-            float(acc[2])) #az
 
     def cmd_gimbal_rate(self, args):
         '''control gimbal rate'''
