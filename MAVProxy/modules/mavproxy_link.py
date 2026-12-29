@@ -140,10 +140,13 @@ class LinkModule(mp_module.MPModule):
             if self.module('console') is not None:
                 if not self.menu_added_console:
                     self.menu_added_console = True
-                    # we don't dynamically update these yet due to a wx bug
-                    self.menu_rm.items = [
-                        MPMenuItem(p, p, '# link remove %s' % p) for p in self.complete_links('')
-                    ]
+                    self.menu_rm.items = []
+                    for conn in self.mpstate.mav_master:
+                        device = getattr(conn, 'link_device', conn.address)
+                        name = device
+                        if getattr(conn, 'label', None):
+                            name = '%s (%s)' % (device, conn.label)
+                        self.menu_rm.items.append(MPMenuItem(name, name, '# link remove %s' % device))
                     self.module('console').add_menu(self.menu)
             else:
                 self.menu_added_console = False
@@ -430,6 +433,9 @@ class LinkModule(mp_module.MPModule):
         conn.mav.set_callback(self.master_callback, conn)
         if hasattr(conn.mav, 'set_send_callback'):
             conn.mav.set_send_callback(self.master_send_callback, conn)
+        # pymavlink strips the transport prefix from network addresses.
+        if device.startswith(('udpin:', 'udpout:', 'udp:', 'udpbcast:', 'tcp:', 'tcpin:')):
+            conn.link_device = device
         conn.linknum = len(self.mpstate.mav_master)
         conn.linkerror = False
         conn.link_delayed = False
@@ -445,6 +451,7 @@ class LinkModule(mp_module.MPModule):
             signing.setup_signing_device(conn, device)
 
         self.mpstate.mav_master.append(conn)
+        self.menu_added_console = False
         self.status.counters['MasterIn'].append(0)
         self.status.bytecounters['MasterIn'].append(self.status.ByteCounter())
         self.mpstate.vehicle_link_map[conn.linknum] = set(())
@@ -468,6 +475,8 @@ class LinkModule(mp_module.MPModule):
         conn = self.mpstate.mav_master[i]
         atts = self.parse_link_attributes(attributes)
         self.apply_link_attributes(conn, atts)
+        if 'label' in atts:
+            self.menu_added_console = False
 
     def cmd_link_attributes(self, args):
         '''change optional link attributes'''
@@ -494,6 +503,7 @@ class LinkModule(mp_module.MPModule):
             conn = self.mpstate.mav_master[i]
             if (str(i) == device or
                     conn.address == device or
+                    getattr(conn, 'link_device', None) == device or
                     getattr(conn, 'label', None) == device):
                 return i
         return None
@@ -519,6 +529,7 @@ class LinkModule(mp_module.MPModule):
             print(msg)
             pass
         self.mpstate.mav_master.pop(i)
+        self.menu_added_console = False
         self.status.counters['MasterIn'].pop(i)
         self.status.bytecounters['MasterIn'].pop(i)
         del self.mpstate.vehicle_link_map[conn.linknum]
