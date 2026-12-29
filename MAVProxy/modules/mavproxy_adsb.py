@@ -103,6 +103,10 @@ class ADSBVehicle(object):
 
 
 class ADSBModule(mp_module.MPModule):
+    # Reserve independent capacity for aircraft and object avoidance items.
+    max_tracks_per_source = 4096
+    _oa_count = 0
+    _last_limit_warning = None
 
     def __init__(self, mpstate):
         super().__init__(mpstate, "adsb", "ADS-B data support", public = True)
@@ -229,6 +233,8 @@ class ADSBModule(mp_module.MPModule):
         # Step 2: delete expired vehicles
         for vehicle_id in expired_ids:
             del self.threat_vehicles[vehicle_id]
+            if vehicle_id.startswith('OA-'):
+                self._oa_count -= 1
 
             for mp in self.module_matching('map*'):
                 mp.map.remove_object(vehicle_id)
@@ -236,7 +242,8 @@ class ADSBModule(mp_module.MPModule):
 
     def add_vehicle(self, state):
         '''handle an incoming vehicle packet'''
-        if state.get('emitter_type') == 255:
+        is_oa = state.get('emitter_type') == 255
+        if is_oa:
             # object avoidance items are numbered from 0, so keep them apart
             # from tracks with the same ICAO address
             id = 'OA-' + str(state['ICAO_address'])
@@ -264,11 +271,19 @@ class ADSBModule(mp_module.MPModule):
             emitter_type = state.get('emitter_type', 0) or 0
         squawk = state['squawk']
 
-        if id not in self.threat_vehicles.keys():  # check to see if the vehicle is in the dict
-            #print("NEW: ", state)
-            # if not then add it
+        if id not in self.threat_vehicles:
+            count = self._oa_count if is_oa else len(self.threat_vehicles) - self._oa_count
+            now = self.get_time()
+            if count >= self.max_tracks_per_source:
+                # Keep refreshing existing tracks until normal expiry frees space.
+                if self._last_limit_warning is None or now - self._last_limit_warning >= 30:
+                    print("ADSB: track limit reached, new tracks may be missing")
+                    self._last_limit_warning = now
+                return
             self.threat_vehicles[id] = ADSBVehicle(id=id, state=state)
-            #print("NEW: ", state)
+            self.threat_vehicles[id].update_time = now
+            if is_oa:
+                self._oa_count += 1
             for mp in self.module_matching('map*'):
                 from MAVProxy.modules.lib import mp_menu
                 from MAVProxy.modules.mavproxy_map import mp_slipmap
