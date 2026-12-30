@@ -20,6 +20,7 @@ except ImportError:
 
 from MAVProxy.modules.lib import mp_module
 from MAVProxy.modules.lib import mp_settings
+from MAVProxy.modules.lib import mp_util
 
 # opcodes
 OP_None = 0
@@ -229,8 +230,8 @@ class FTPWorker(mp_module.MPModule):
 
     @property
     def master(self):
-        '''the link the vehicle being talked to was last heard on'''
-        return self.mpstate.master(self.ftp_target_system)
+        '''the link to talk to the vehicle on'''
+        return mp_util.link_for_system(self.mpstate, self.ftp_target_system)
 
     def prepare_send(self, op, preserve_seq=False):
         '''prepare a request and update protocol state as if it was sent'''
