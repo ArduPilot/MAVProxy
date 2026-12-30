@@ -522,7 +522,16 @@ class FenceModule(mission_item_protocol.MissionItemProtocolModule):
         self.setcircleradius(int(args[0]), radius=float(args[1]))
 
     def cmd_movecircle(self, args):
+        if len(args) < 1:
+            print("usage: fence movecircle INDEX")
+            return
         self.movecircle(int(args[0]))
+
+    def cmd_removecircle(self, args):
+        if len(args) < 1:
+            print("usage: fence removecircle INDEX")
+            return
+        self.removecircle(int(args[0]))
 
     def removecircle(self, seq):
         '''remove circle at offset seq'''
@@ -737,7 +746,16 @@ class FenceModule(mission_item_protocol.MissionItemProtocolModule):
         ]
 
     def cmd_removepolygon(self, args):
+        if len(args) < 1:
+            print("usage: fence removepolygon POLY_FIRSTPOINT")
+            return
         self.removepolygon(int(args[0]))
+
+    def cmd_removepolygon_point(self, args):
+        if len(args) < 2:
+            print("usage: fence removepolygon_point POLY_FIRSTPOINT POINT_OFFSET")
+            return
+        self.removepolygon_point(int(args[0]), int(args[1]))
 
     def removepolygon(self, seq):
         '''remove polygon at offset seq'''
@@ -843,7 +861,9 @@ class FenceModule(mission_item_protocol.MissionItemProtocolModule):
             'enable': self.cmd_enable,
             'disable': self.cmd_disable,
             'draw': self.cmd_draw,
+            'removecircle': (self.cmd_removecircle, ["INDEX"]),
             'removepolygon': (self.cmd_removepolygon, ["POLY_FIRSTPOINT"]),
+            'removepolygon_point': (self.cmd_removepolygon_point, ["POLY_FIRSTPOINT", "POINT_OFFSET"]),
         })
         return ret
 
