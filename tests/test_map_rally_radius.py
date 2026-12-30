@@ -45,3 +45,10 @@ def test_circles_are_redrawn_when_the_radius_changes(rally_map):
     rally_map.params['WP_LOITER_RAD'] = -45.0
     assert rally_map.circles() == [-45.0]
     assert rally_map.circles() == []
+
+
+def test_no_circles_without_a_radius(rally_map):
+    '''a component which does not have the parameter can be selected'''
+    assert rally_map.circles() == [60.0]
+    del rally_map.params['WP_LOITER_RAD']
+    assert rally_map.circles() == []

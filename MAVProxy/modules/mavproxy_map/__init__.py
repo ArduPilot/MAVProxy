@@ -37,6 +37,7 @@ class MapModule(mp_module.MPModule):
         self.lat_lon_heading = {}
         self.wp_change_time = 0
         self.wp_display_loader = None
+        self.wp_loiter_rad = None
         self.fence_change_time = 0
         self.rally_change_time = 0
         self.rally_loiter_rad = None
@@ -1393,17 +1394,21 @@ Usage: map circle <radius> <colour>
         self.map.check_events()
 
     def check_redisplay_waypoints(self):
-        # if the waypoints have changed, redisplay
+        # if the waypoints or the radius they are circled at have changed,
+        # redisplay
         wp_module = self.module('wp')
         if wp_module is None:
             '''wp nodule not loaded'''
             return
         wploader = get_mission_for_map(self.mpstate)
         last_wp_change = wploader.last_change
+        loiter_rad = self.default_circle_radius()
         if (self.wp_display_loader is not wploader or
+                self.wp_loiter_rad != loiter_rad or
                 (self.wp_change_time != last_wp_change and abs(time.time() - last_wp_change) > 1)):
             self.wp_display_loader = wploader
             self.wp_change_time = last_wp_change
+            self.wp_loiter_rad = loiter_rad
             self.display_waypoints()
 
             # this may have affected the landing lines from the rally points:
@@ -1480,7 +1485,7 @@ Usage: map circle <radius> <colour>
                     popup_menu=popup,
                 ))
 
-                if self.map_settings.rallycircle:
+                if self.map_settings.rallycircle and loiter_rad is not None:
                     self.map.add_object(mp_slipmap.SlipCircle(
                         'Rally Circ %u' % (i+1),
                         'RallyPoints',

@@ -202,3 +202,29 @@ def test_radius_boxes_set_the_parameter(backend, kind, rad, command):
     backend.state.public_modules['param'] = param
     backend.process(kind, rad=rad)
     param.cmd_param.assert_called_once_with(command)
+
+
+def test_loiter_circles_are_redrawn_when_the_radius_changes(backend):
+    '''the vehicle can answer long after the radius was set, and the draft
+    does not change when it does'''
+    from MAVProxy.modules import mavproxy_map
+    from MAVProxy.modules.mavproxy_map import mp_slipmap
+    params = {'WP_LOITER_RAD': 60.0}
+    backend.state.functions.get_mav_param = lambda name, default=None: params.get(name, default)
+    with mock.patch.object(mp_slipmap, 'MPSlipMap'):
+        display = mavproxy_map.MapModule(backend.state)
+    draft = mission(3)
+    draft.wp(2).command = mavutil.mavlink.MAV_CMD_NAV_LOITER_UNLIM
+    backend.process(me_event.MEE_MAP_MISSION, wploader=draft)
+
+    def circles():
+        display.map.add_object.reset_mock()
+        display.idle_task()
+        return [call.args[0].radius for call in display.map.add_object.call_args_list
+                if isinstance(call.args[0], mp_slipmap.SlipCircle)]
+
+    assert circles() == [60.0]
+    assert circles() == []
+    params['WP_LOITER_RAD'] = 90.0
+    assert circles() == [90.0]
+    assert circles() == []
