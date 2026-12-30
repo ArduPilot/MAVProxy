@@ -78,6 +78,10 @@ REBOOT_CONFIRMATIONS = 3
 REBOOT_CONFIRMATION_MS = 1000
 REBOOT_TIMESTAMP_MARGIN_MS = 10000
 
+# events held before a reboot is noticed are replayed when it is, if
+# stamped no later than this after the time since boot which confirmed it
+REPLAY_MARGIN_MS = 1000
+
 # the sequence numbers and timestamps of this many recent events are
 # kept, so copies of them (re-sent for another GCS, or from a lagging
 # link) are not shown again
@@ -95,6 +99,10 @@ COMPONENT_INFORMATION_TRIES = 3
 # a failed metadata download is retried this often, this many times
 FETCH_RETRY_DELAY = 5
 FETCH_TRIES = 3
+
+# after which metadata is looked for again this long later, as the
+# component may have been busy or its link poor
+METADATA_RETRY_DELAY = 60
 MAX_METADATA_SIZE = 1024 * 1024
 
 
@@ -151,6 +159,8 @@ class ReceiveSequence(object):
         self.events_lost = 0
         # set once reboots are detected from the sender's other messages
         self.reboots_from_boot_time = False
+        # the sender's newest time since boot, if it sends one
+        self.clock_ms = None
 
     def reset(self):
         # sequence number of the next event to be returned
@@ -166,6 +176,9 @@ class ReceiveSequence(object):
         self.requested = None
         self.request_time = 0
         self.request_tries = 0
+        # (time received, sequence) of a RESET flag waiting for an event
+        # to show it is a restart and not a late link joining
+        self.reset_pending = None
 
     def restart(self):
         '''the sender's sequence starts again'''
@@ -176,15 +189,30 @@ class ReceiveSequence(object):
     def reboot(self, now, boot_ms=None):
         '''the sender rebooted, boot_ms ago if known: start its sequence
         again, with any events held which may be from after the reboot'''
-        suspects = [m for (t, m) in self.suspects]
+        held = [m for (t, m) in self.suspects] + list(self.out_of_order.values())
         if boot_ms is not None:
-            suspects = [m for m in suspects if m.event_time_boot_ms <= boot_ms]
-        suspects.sort(key=lambda m: m.event_time_boot_ms)
+            held = [m for m in held if m.event_time_boot_ms <= boot_ms + REPLAY_MARGIN_MS]
+        held.sort(key=lambda m: (m.event_time_boot_ms, m.sequence))
         self.restart()
         ret = []
-        for m in suspects:
+        for m in held:
             ret.extend(self.handle_event(m, now))
         return ret
+
+    def confirms_reset(self, m):
+        '''true if m, not a copy of one shown, follows a pending RESET'''
+        (t, sequence) = self.reset_pending
+        return m.sequence == (sequence + 1) & 0xFFFF or not sequence_newer(sequence, m.sequence)
+
+    def copy_from_this_boot(self, m):
+        '''true if m, a copy of an event shown, can only be from the
+        sender's current boot: stamped no earlier than the last event
+        shown and no later than its clock'''
+        if self.clock_ms is None:
+            return False
+        if self.last_time_boot_ms is not None and m.event_time_boot_ms < self.last_time_boot_ms:
+            return False
+        return m.event_time_boot_ms <= self.clock_ms + REPLAY_MARGIN_MS
 
     def seen(self, m):
         '''true if m is a copy of an event shown'''
@@ -200,7 +228,20 @@ class ReceiveSequence(object):
 
     def handle_event(self, m, now):
         if self.seen(m):
+            if m.sequence == self.expected and self.copy_from_this_boot(m):
+                # shown before a reboot was noticed, then asked for
+                # again once its sequence started again
+                self.expected = (self.expected + 1) & 0xFFFF
+                ret = self.take_out_of_order()
+                self.request_missing(now)
+                return ret
             return []
+        if self.reset_pending is not None:
+            if now - self.reset_pending[0] >= SUSPECT_TIMEOUT:
+                self.reset_pending = None
+            elif self.confirms_reset(m):
+                self.suspects.append((now, m))
+                return self.reboot(now)
         if (self.expected is not None and m.sequence != self.expected and
                 not sequence_newer(self.expected, m.sequence)):
             # before the next event expected
@@ -230,21 +271,28 @@ class ReceiveSequence(object):
     def handle_current_sequence(self, sequence, flags, now):
         ret = []
         if (flags & MAV_EVENT_CURRENT_SEQUENCE_FLAGS_RESET and
-                self.expected is not None and
-                not self.reboots_from_boot_time):
-            # the sender restarted its sequence.  The flag is set on
-            # each link's first message, so where reboots can be told
-            # from the sender's other messages it is not needed, and a
-            # second link joining late would look like a restart.  Only
-            # start again if it has gone back past events we already
-            # have, or has sent none since (65535, one before the first)
+                self.expected is not None):
+            # the sender may have restarted its sequence.  Only if it
+            # has gone back past events we already have, or has sent
+            # none since (65535, one before the first)
             last_received = (self.expected - 1) & 0xFFFF
             if sequence != last_received and (sequence == 0xFFFF or
                                               not sequence_newer(last_received, sequence)):
-                ret = self.reboot(now)
+                self.reset_pending = (now, sequence)
+                if (not self.reboots_from_boot_time or
+                        any(self.confirms_reset(m) for (t, m) in self.suspects)):
+                    ret = self.reboot(now)
+                else:
+                    # the flag is set on each link's first message, so
+                    # this may be a second link joining late.  An
+                    # event following it, not a copy of one shown,
+                    # confirms it; until then its sequence is not used
+                    return []
         if self.expected is None:
             self.expected = (sequence + 1) & 0xFFFF
-        self.current = sequence
+        if self.current is None or not sequence_newer(sequence, self.current):
+            # an older one, from a lagging link, must not cancel a request
+            self.current = sequence
         self.request_missing(now)
         return ret
 
@@ -362,10 +410,15 @@ class ComponentEvents(object):
         # first of their times
         self.boot_time_back = 0
         self.boot_time_back_first_ms = 0
-        # events dropped as too many arrived before the metadata
-        self.undecoded_dropped = 0
+        # restarts of the event sequence, and how many there had been at
+        # the last time since boot from before a reboot
+        self.restarts = 0
+        self.restarts_at_last_boot_ms = 0
         # metadata to be found again once the download running ends
         self.rediscover = False
+        # when to look again for metadata not found for a reason which
+        # may not last
+        self.retry_at = None
 
     def name(self):
         return "%u:%u" % (self.sysid, self.compid)
@@ -377,9 +430,13 @@ class ComponentEvents(object):
         self.module.show(MAV_SEVERITY_WARNING,
                          "%u events from %s lost" % (count, self.name()))
 
-    def set_unavailable(self, reason):
+    def set_unavailable(self, reason, retry_at=None):
+        '''give up on finding metadata, or until retry_at if the reason
+        may not last, using any found before until then'''
         self.unavailable = reason
-        self.metadata = None
+        self.retry_at = retry_at
+        if retry_at is None:
+            self.metadata = None
         self.state = 'done'
         if self.module.event_settings.verbose:
             print("event: no metadata for %s: %s" % (self.name(), reason))
@@ -387,6 +444,8 @@ class ComponentEvents(object):
 
     def receive(self, events):
         for m in events:
+            if not self.module.wanted(m):
+                continue
             if self.metadata is None and self.unavailable is None:
                 if len(self.undecoded) < MAX_UNDECODED:
                     self.undecoded.append(m)
@@ -406,25 +465,35 @@ class ComponentEvents(object):
         '''notice a reboot from the time_boot_ms in the component's
         other messages'''
         self.sequence.reboots_from_boot_time = True
+        self.sequence.clock_ms = time_boot_ms
         if (self.last_boot_ms is not None and
                 time_boot_ms + BOOT_TIME_MARGIN_MS < self.last_boot_ms):
-            if self.boot_time_back == 0:
+            if self.boot_time_back == 0 or time_boot_ms < self.boot_time_back_first_ms:
+                # a run going back starts here; one stray sample from a
+                # lagging link must not hold the start of a real reboot
+                self.boot_time_back = 0
                 self.boot_time_back_first_ms = time_boot_ms
             self.boot_time_back += 1
             if (self.boot_time_back < REBOOT_CONFIRMATIONS or
                     time_boot_ms - self.boot_time_back_first_ms < REBOOT_CONFIRMATION_MS):
                 return
-            self.receive(self.sequence.reboot(now, time_boot_ms))
+            if self.restarts == self.restarts_at_last_boot_ms:
+                self.receive(self.sequence.reboot(now, time_boot_ms))
+            # else the sequence already restarted for this reboot, from
+            # the RESET flag or event timestamps
         self.boot_time_back = 0
         self.last_boot_ms = time_boot_ms
+        self.restarts_at_last_boot_ms = self.restarts
 
     def sequence_restarted(self):
+        self.restarts += 1
         # the component may have new firmware, and so new metadata.
         # Events are shown with the old metadata until the new arrives
         self.rediscover = True
 
     def start_discovery(self):
         self.rediscover = False
+        self.retry_at = None
         self.unavailable = None
         self.state = 'request-component-information'
         self.tries = 0
@@ -445,11 +514,13 @@ class ComponentEvents(object):
     def update(self, now):
         if self.rediscover and self.state != 'fetching':
             self.start_discovery()
+        if self.state == 'done' and self.retry_at is not None and now >= self.retry_at:
+            self.start_discovery()
         if now < self.next_attempt:
             return
         if self.state == 'request-component-information':
             if self.tries >= COMPONENT_INFORMATION_TRIES:
-                self.set_unavailable("no COMPONENT_INFORMATION")
+                self.set_unavailable("no COMPONENT_INFORMATION", now + METADATA_RETRY_DELAY)
                 return
             self.tries += 1
             self.module.request_component_information(self.sysid, self.compid)
@@ -468,7 +539,7 @@ class ComponentEvents(object):
         '''start fetching uri, calling callback with its contents.
         Failures leave the state as it is, to be tried again'''
         if self.tries >= FETCH_TRIES:
-            self.set_unavailable("could not fetch %s" % uri)
+            self.set_unavailable("could not fetch %s" % uri, now + METADATA_RETRY_DELAY)
             return
         contents = self.module.cache_get(crc)
         if contents is not None:
@@ -704,8 +775,8 @@ class event(mp_module.MPModule):
                 msgid, 0, 0, 0, 0, 0, 0)
 
     def master_for(self, sysid):
-        '''the link a system was last heard on'''
-        return self.mpstate.master(sysid)
+        '''the link to talk to a system on'''
+        return mp_util.link_for_system(self.mpstate, sysid)
 
     def is_target(self, component):
         if component.sysid != self.target_system:
@@ -727,14 +798,18 @@ class event(mp_module.MPModule):
             (fg, bg) = ('black', 'white')
         self.console.writeln(text, fg=fg, bg=bg)
 
+    def wanted(self, m):
+        '''true if an event is one to show'''
+        if m.log_levels & 0xF > LOG_LEVEL_DEBUG:
+            return False
+        return (m.destination_system in (0, self.settings.source_system) and
+                m.destination_component in (0, self.settings.source_component))
+
     def display(self, component, m):
         '''display an event, decoded if we have its metadata'''
+        if not self.wanted(m):
+            return
         level = m.log_levels & 0xF
-        if level > LOG_LEVEL_DEBUG:
-            return
-        if (m.destination_system not in (0, self.settings.source_system) or
-                m.destination_component not in (0, self.settings.source_component)):
-            return
         prefix = "Event: "
         if not self.is_target(component):
             prefix = "Event (%s): " % component.name()

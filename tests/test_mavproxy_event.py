@@ -220,6 +220,98 @@ class ReceiveSequenceTest(unittest.TestCase):
         self.assertEqual(self.seq.expected, 4)
         self.assertEqual(self.rec.requests, [])
 
+    def test_reset_flag_confirmed_by_following_event_when_boot_time_known(self):
+        # a reboot whose clock is not seen going back far enough
+        self.seq.reboots_from_boot_time = True
+        for s in range(4):
+            self.seq.handle_event(event_msg(s, time_boot_ms=1000 + s), 0)
+        self.assertEqual(self.seq.handle_current_sequence(65535, RESET, 0), [])
+        self.assertEqual(seqs(self.seq.handle_event(event_msg(0, time_boot_ms=200), 0)), [0])
+        self.assertEqual(seqs(self.seq.handle_event(event_msg(1, time_boot_ms=300), 0)), [1])
+        self.assertEqual(self.rec.requests, [])
+        self.assertEqual(self.rec.lost, [])
+
+    def test_reset_flag_confirmed_by_held_event_when_boot_time_known(self):
+        self.seq.reboots_from_boot_time = True
+        for s in range(4):
+            self.seq.handle_event(event_msg(s, time_boot_ms=1000 + s), 0)
+        self.seq.handle_event(event_msg(0, time_boot_ms=200), 0)
+        self.assertEqual(seqs(self.seq.handle_current_sequence(0, RESET, 0)), [0])
+
+    def test_reset_to_first_sequence_from_upper_half_when_boot_time_known(self):
+        self.seq.reboots_from_boot_time = True
+        self.seq.handle_event(event_msg(40000), 0)
+        self.seq.handle_current_sequence(65535, RESET, 0)
+        self.assertEqual(self.rec.requests, [])
+        self.assertEqual(seqs(self.seq.handle_event(event_msg(0, time_boot_ms=500), 0)), [0])
+        self.assertEqual(self.rec.requests, [])
+
+    def test_new_event_after_late_link_reset_is_not_a_restart(self):
+        self.seq.reboots_from_boot_time = True
+        for s in range(4):
+            self.seq.handle_event(event_msg(s), 0)
+        self.seq.handle_current_sequence(1, RESET, 0)
+        self.assertEqual(seqs(self.seq.handle_event(event_msg(4, time_boot_ms=1100), 0)), [4])
+        self.assertEqual(self.seq.expected, 5)
+
+    def test_copies_from_this_boot_asked_for_again_are_not_lost(self):
+        # events from a new boot ran past the old expected number before
+        # the reboot was noticed
+        self.seq.reboots_from_boot_time = True
+        for s in range(3):
+            self.seq.handle_event(event_msg(s, time_boot_ms=1000 + s * 100), 0)
+        self.seq.clock_ms = 2000
+        for s in range(3):
+            self.seq.handle_event(event_msg(s, time_boot_ms=100 + s * 100), 0)
+        for s in (3, 4):
+            self.seq.handle_event(event_msg(s, time_boot_ms=100 + s * 100), 0)
+        self.seq.clock_ms = 600
+        self.assertEqual(seqs(self.seq.reboot(0, 600)), [0, 1, 2])
+        self.seq.handle_current_sequence(4, 0, 0)
+        for s in (3, 4):
+            self.seq.handle_event(event_msg(s, time_boot_ms=100 + s * 100), 0)
+        self.assertEqual(self.seq.expected, 5)
+        self.assertEqual(self.seq.requested, None)
+        self.assertEqual(self.rec.lost, [])
+
+    def test_copy_from_before_reboot_does_not_advance(self):
+        self.seq.reboots_from_boot_time = True
+        self.seq.handle_event(event_msg(5, time_boot_ms=59000), 0)
+        self.seq.clock_ms = 2000
+        self.seq.reboot(0, 2000)
+        self.seq.handle_current_sequence(4, 0, 0)
+        # a copy of the last boot's 5, then this boot's
+        self.assertEqual(self.seq.handle_event(event_msg(5, time_boot_ms=59000), 0), [])
+        self.assertEqual(seqs(self.seq.handle_event(event_msg(5, time_boot_ms=1500), 0)), [5])
+
+    def test_event_held_ahead_replayed_on_reboot(self):
+        self.seq.reboots_from_boot_time = True
+        for s in range(3):
+            self.seq.handle_event(event_msg(s, time_boot_ms=1000 + s * 100), 0)
+        # from a new boot, ahead of the old expected number
+        self.seq.handle_event(event_msg(5, time_boot_ms=900), 0)
+        self.assertEqual(seqs(self.seq.reboot(0, 1500)), [5])
+
+    def test_event_stamped_just_after_confirmation_replayed(self):
+        self.seq.reboots_from_boot_time = True
+        self.seq.handle_event(event_msg(40, time_boot_ms=60000), 0)
+        self.seq.handle_event(event_msg(0, time_boot_ms=2600), 0)
+        self.assertEqual(seqs(self.seq.reboot(0, 2500)), [0])
+
+    def test_events_in_same_millisecond_replayed_in_order(self):
+        self.seq.reboots_from_boot_time = True
+        self.seq.handle_event(event_msg(40, time_boot_ms=60000), 0)
+        self.seq.handle_event(event_msg(1, time_boot_ms=2400), 0)
+        self.seq.handle_event(event_msg(0, time_boot_ms=2400), 0)
+        self.assertEqual(seqs(self.seq.reboot(0, 2500)), [0, 1])
+
+    def test_older_current_sequence_keeps_request(self):
+        self.seq.handle_event(event_msg(5), 0)
+        self.seq.handle_current_sequence(8, 0, 0)
+        # from a lagging link
+        self.seq.handle_current_sequence(6, 0, 0)
+        self.assertEqual(self.seq.requested, (6, 8))
+
     def test_old_event_ignored_when_boot_time_known(self):
         self.seq.reboots_from_boot_time = True
         self.seq.handle_event(event_msg(40, time_boot_ms=60000), 0)
@@ -349,14 +441,15 @@ class FakeMPState:
                                               target_system=1, target_component=1)
         self.mav = FakeMAV()
         self.modules = {'link': FakeLink()}
-        self.master_sysids = []
+        # the selected link, and the link each system was last heard on
+        self.selected = types.SimpleNamespace(mav=self.mav, sysid_state={1: None})
+        self.links = {}
 
     def module(self, name):
         return self.modules.get(name)
 
     def master(self, target_sysid=-1):
-        self.master_sysids.append(target_sysid)
-        return types.SimpleNamespace(mav=self.mav)
+        return self.links.get(target_sysid, self.selected)
 
 
 def component_information(uri, crc, sysid=1, compid=1):
@@ -585,6 +678,62 @@ class EventModuleTest(unittest.TestCase):
             self.module.mavlink_packet(event_msg(s, 0x0100000a))
         self.assertEqual(self.module.components[(1, 1)].sequence.events_lost, 10)
 
+    def test_stray_sample_does_not_hide_reboot(self):
+        self.module.mavlink_packet(event_msg(40, 0x0100000a, time_boot_ms=59000))
+        self.connect()
+        self.boot_time(60000)
+        sent = len(self.mpstate.mav.sent)
+        # one late sample from a lagging link, then a reboot
+        self.boot_time(56000)
+        for t in (1500, 2000, 2500):
+            self.boot_time(t)
+        self.module.idle_task()
+        self.assertTrue(self.component_information_requested(sent))
+
+    def test_reset_then_boot_time_restarts_once(self):
+        self.module.mavlink_packet(event_msg(40, 0x0100000a, time_boot_ms=59000))
+        self.connect()
+        self.boot_time(60000)
+        self.module.mavlink_packet(types.SimpleNamespace(
+            sequence=65535, flags=RESET, get_type=lambda: 'CURRENT_EVENT_SEQUENCE',
+            get_srcSystem=lambda: 1, get_srcComponent=lambda: 1))
+        self.module.mavlink_packet(event_msg(0, 0x0100000a, time_boot_ms=1400))
+        component = self.module.components[(1, 1)]
+        self.assertEqual(component.restarts, 1)
+        for t in (1500, 2000, 2500):
+            self.boot_time(t)
+        self.assertEqual(component.restarts, 1)
+        self.assertEqual(component.sequence.expected, 1)
+
+    def test_metadata_looked_for_again_after_no_answer(self):
+        self.module.mavlink_packet(event_msg(0, 0x0100000a))
+        component = self.module.components[(1, 1)]
+        now = 0
+        for i in range(mavproxy_event.COMPONENT_INFORMATION_TRIES * 2 + 1):
+            component.update(now)
+            now += mavproxy_event.COMPONENT_INFORMATION_TIMEOUT
+        self.assertIn("no COMPONENT_INFORMATION", self.module.status_text())
+        sent = len(self.mpstate.mav.sent)
+        component.update(now + mavproxy_event.METADATA_RETRY_DELAY)
+        self.assertTrue(self.component_information_requested(sent))
+
+    def test_no_metadata_published_is_final(self):
+        self.module.mavlink_packet(event_msg(0, 0x0100000a))
+        self.module.idle_task()
+        self.module.mavlink_packet(component_information("", 0))
+        component = self.module.components[(1, 1)]
+        sent = len(self.mpstate.mav.sent)
+        component.update(time.time() + mavproxy_event.METADATA_RETRY_DELAY * 2)
+        self.assertFalse(self.component_information_requested(sent))
+
+    def test_events_not_shown_are_not_held(self):
+        for s in range(mavproxy_event.MAX_UNDECODED + 10):
+            self.module.mavlink_packet(event_msg(s, 0x0100000a, log_levels=0x88))
+        self.module.mavlink_packet(event_msg(60, 0x0100000a))
+        self.connect()
+        self.assertEqual(self.lines(), ["Event: Fence enabled"])
+        self.assertEqual(self.module.components[(1, 1)].sequence.events_lost, 0)
+
     def test_lagging_link_is_not_a_reboot(self):
         self.module.mavlink_packet(event_msg(40, 0x0100000a, time_boot_ms=59000))
         self.connect()
@@ -656,11 +805,24 @@ class EventModuleTest(unittest.TestCase):
         self.assertTrue(self.module.multi_vehicle)
 
     def test_requests_sent_on_the_vehicles_link(self):
+        # vehicle 2 is not heard on the selected link
+        other = FakeMAV()
+        self.mpstate.links[2] = types.SimpleNamespace(mav=other, sysid_state={2: None})
         self.module.mavlink_packet(event_msg(0, 0x0100000a, sysid=2))
         self.module.idle_task()
         self.module.mavlink_packet(event_msg(2, 0x0100000a, sysid=2))
-        self.assertEqual(set(self.mpstate.master_sysids), {2})
-        self.assertIn(('REQUEST_EVENT', 2, 1, 1, 1), self.mpstate.mav.sent)
+        self.assertIn(('REQUEST_EVENT', 2, 1, 1, 1), other.sent)
+        self.assertNotIn(('REQUEST_EVENT', 2, 1, 1, 1), self.mpstate.mav.sent)
+
+    def test_requests_stay_on_the_selected_link(self):
+        # a companion computer's newer heartbeat on another link must
+        # not move requests for the autopilot to it
+        other = FakeMAV()
+        self.mpstate.links[1] = types.SimpleNamespace(mav=other, sysid_state={1: None})
+        self.module.mavlink_packet(event_msg(0, 0x0100000a))
+        self.module.mavlink_packet(event_msg(2, 0x0100000a))
+        self.assertIn(('REQUEST_EVENT', 1, 1, 1, 1), self.mpstate.mav.sent)
+        self.assertEqual([x for x in other.sent if x[0] == 'REQUEST_EVENT'], [])
 
     def test_no_prefix_when_targeting_all_components(self):
         self.mpstate.settings.target_component = 0
