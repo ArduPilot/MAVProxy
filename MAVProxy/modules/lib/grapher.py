@@ -96,6 +96,32 @@ class MilliFormatter(matplotlib.dates.AutoDateFormatter):
             return v[:-3]
         return v
 
+
+class _MessageInstances:
+    """Expose MSG.field and MSG[id].field using only messages seen so far."""
+
+    def __init__(self, msg, by_id):
+        # Helpers such as distance_home can retain the first message.
+        self._latest = msg
+        self._by_id = by_id
+        field = getattr(msg, 'instance_field', None)
+        if field is None and hasattr(msg, 'fmt'):
+            field = msg.fmt.instance_field
+        self._instance_id = getattr(msg, field, None) if field is not None else None
+
+    def _remember(self):
+        if self._instance_id is not None:
+            self._by_id[self._instance_id] = self._latest
+
+    def __getattr__(self, name):
+        return getattr(object.__getattribute__(self, '_latest'), name)
+
+    def __getitem__(self, key):
+        if key not in self._by_id:
+            raise IndexError(key)
+        return self._by_id[key]
+
+
 class MavGraph(object):
     def __init__(self, flightmode_colourmap=None):
         self.lowest_x = None
@@ -738,6 +764,9 @@ class MavGraph(object):
     def add_data(self, t, msg, vars):
         '''add some data'''
         mtype = msg.get_type()
+        # Only selected samples should contribute to indexed expressions.
+        if isinstance(vars[mtype], _MessageInstances):
+            vars[mtype]._remember()
         for i in range(0, len(self.fields)):
             if mtype not in self.field_types[i]:
                 continue
@@ -745,22 +774,14 @@ class MavGraph(object):
             has_instance = False
             ins_value = None
             if mtype in self.instance_types[i]:
-                instance_field = getattr(msg,'instance_field',None)
-                if instance_field is None and hasattr(msg,'fmt'):
-                    instance_field = getattr(msg.fmt,'instance_field')
-                if instance_field is not None:
-                    ins_value = getattr(msg,instance_field,None)
-                    if ins_value is None or not str(ins_value) in self.instance_types[i][mtype]:
-                        continue
-                    if not mtype in vars or not isinstance(vars[mtype], dict):
-                        vars[mtype] = dict()
-
-                    vars[mtype][ins_value] = msg
-                    if isinstance(ins_value, str):
-                        mtype_instance = '%s[%s]' % (mtype, ins_value)
-                        mtype_instance_str = '%s["%s"]' % (mtype, getattr(msg, instance_field))
-                        f = f.replace(mtype_instance, mtype_instance_str)
-                    has_instance = True
+                ins_value = vars[mtype]._instance_id
+                if ins_value is None or str(ins_value) not in self.instance_types[i][mtype]:
+                    continue
+                if isinstance(ins_value, str):
+                    mtype_instance = '%s[%s]' % (mtype, ins_value)
+                    mtype_instance_str = '%s["%s"]' % (mtype, ins_value)
+                    f = f.replace(mtype_instance, mtype_instance_str)
+                has_instance = True
 
             # allow for capping the displayed message rate
             if self.max_message_rate > 0:
@@ -853,20 +874,31 @@ class MavGraph(object):
         except Exception:
             pass
 
+        instances = {name: {} for field in self.instance_types for name in field}
         all_messages = {}
+        condition_messages = {}
+        condition_instances = {name: {} for name in instances}
 
         while True:
             msg = mlog.recv_match(type=self.msg_types)
             if msg is None:
                 break
             mtype = msg.get_type()
-            if not mtype in all_messages or not isinstance(all_messages[mtype],dict):
+            if mtype in instances:
+                all_messages[mtype] = _MessageInstances(msg, instances[mtype])
+            else:
                 all_messages[mtype] = msg
+            if self.condition:
+                # Conditions see incoming values even when the sample is filtered out.
+                if mtype in condition_instances:
+                    condition_messages[mtype] = _MessageInstances(msg, condition_instances[mtype])
+                    condition_messages[mtype]._remember()
+                else:
+                    condition_messages[mtype] = msg
             if mtype not in self.msg_types:
                 continue
-            if self.condition:
-                if not mavutil.evaluate_condition(self.condition, all_messages):
-                    continue
+            if self.condition and not mavutil.evaluate_condition(self.condition, condition_messages):
+                continue
             tdays = timestamp_to_days(msg._timestamp, self.timeshift)
 
             if all_false or len(flightmode_selections) == 0:
