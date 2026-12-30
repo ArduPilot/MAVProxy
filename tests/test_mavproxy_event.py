@@ -164,6 +164,62 @@ class ReceiveSequenceTest(unittest.TestCase):
         self.assertEqual(self.seq.requested, None)
         self.assertEqual(seqs(self.seq.handle_event(event_msg(12), 0)), [12])
 
+    def give_up_on(self, first, last):
+        '''receive the events either side of first..last, and give up on
+        them'''
+        self.seq.handle_event(event_msg((first - 1) & 0xFFFF, time_boot_ms=60000), 0)
+        self.seq.handle_event(event_msg((last + 1) & 0xFFFF, time_boot_ms=60100), 0)
+        now = 0
+        for i in range(mavproxy_event.REQUEST_TRIES):
+            now += mavproxy_event.REQUEST_TIMEOUT
+            self.seq.update(now)
+        self.assertEqual(self.rec.lost, [last - first + 1])
+        return now
+
+    def test_given_up_number_not_hidden_after_reboot(self):
+        now = self.give_up_on(6, 7)
+        self.seq.reboot(now)
+        self.assertEqual(seqs(self.seq.handle_event(event_msg(6, time_boot_ms=500), now)), [6])
+
+    def test_given_up_number_not_hidden_before_reboot_noticed(self):
+        self.seq.reboots_from_boot_time = True
+        now = self.give_up_on(6, 7)
+        # from after a reboot not yet noticed
+        self.assertEqual(self.seq.handle_event(event_msg(6, time_boot_ms=500), now), [])
+        self.assertEqual(seqs(self.seq.reboot(now)), [6])
+
+    def test_held_events_replayed_in_time_order(self):
+        self.seq.reboots_from_boot_time = True
+        self.seq.handle_event(event_msg(40, time_boot_ms=60000), 0)
+        # from after a reboot not yet noticed, arriving out of order
+        self.seq.handle_event(event_msg(1, time_boot_ms=2450), 0)
+        self.seq.handle_event(event_msg(0, time_boot_ms=2400), 0)
+        self.assertEqual(seqs(self.seq.reboot(0)), [0, 1])
+
+    def test_old_copy_held_before_reboot_not_replayed(self):
+        self.seq.reboots_from_boot_time = True
+        self.seq.handle_event(event_msg(40, time_boot_ms=60000), 0)
+        # 39 re-sent for another GCS just before the reboot
+        self.seq.handle_event(event_msg(39, time_boot_ms=59000), 0)
+        self.seq.handle_event(event_msg(0, time_boot_ms=2400), 0)
+        self.assertEqual(seqs(self.seq.reboot(0, 3000)), [0])
+
+    def test_reset_to_first_sequence_from_upper_half(self):
+        self.seq.handle_event(event_msg(40000), 0)
+        self.seq.handle_current_sequence(65535, RESET, 0)
+        self.assertEqual(seqs(self.seq.handle_event(event_msg(0, time_boot_ms=500), 0)), [0])
+        self.assertEqual(self.rec.requests, [])
+
+    def test_reset_flag_from_late_link_ignored_when_boot_time_known(self):
+        self.seq.reboots_from_boot_time = True
+        for s in range(4):
+            self.seq.handle_event(event_msg(s), 0)
+        # a second link's first message, behind the first link
+        self.seq.handle_current_sequence(1, RESET, 0)
+        self.seq.handle_current_sequence(3, 0, 0)
+        self.assertEqual(self.seq.expected, 4)
+        self.assertEqual(self.rec.requests, [])
+
     def test_old_event_ignored_when_boot_time_known(self):
         self.seq.reboots_from_boot_time = True
         self.seq.handle_event(event_msg(40, time_boot_ms=60000), 0)
@@ -426,7 +482,7 @@ class EventModuleTest(unittest.TestCase):
         self.connect()
         self.boot_time(60000)
         sent = len(self.mpstate.mav.sent)
-        for t in (1500, 1550, 1600):
+        for t in (1500, 2000, 2500):
             self.boot_time(t)
         # after the reboot the sequence starts again, and the metadata
         # is asked for again in case the firmware changed
@@ -445,7 +501,7 @@ class EventModuleTest(unittest.TestCase):
         self.module.mavlink_packet(event_msg(0, 0x0100000a, time_boot_ms=2400))
         self.module.mavlink_packet(event_msg(1, 0x0101000a, time_boot_ms=2450, log_levels=0x44, arguments=[3]))
         self.assertEqual(self.lines(), ["Event: Fence enabled"])
-        for t in (2900, 2950, 3000):
+        for t in (2900, 3400, 3900):
             self.boot_time(t)
         self.assertEqual(self.lines(), ["Event: Fence enabled"] * 2 + ["Event: Failed to change to mode 3"])
 
@@ -458,6 +514,76 @@ class EventModuleTest(unittest.TestCase):
         self.assertEqual(len(sequence.suspects), 1)
         sequence.update(time.time() + mavproxy_event.SUSPECT_TIMEOUT)
         self.assertEqual(sequence.suspects, [])
+
+    def component_information_requested(self, sent):
+        return (('COMMAND_LONG', 1, 1, mavproxy_event.MAV_CMD_REQUEST_MESSAGE,
+                 mavproxy_event.MAVLINK_MSG_ID_COMPONENT_INFORMATION) in self.mpstate.mav.sent[sent:])
+
+    def test_lagging_burst_is_not_a_reboot(self):
+        self.module.mavlink_packet(event_msg(40, 0x0100000a, time_boot_ms=59000))
+        self.connect()
+        self.boot_time(60000)
+        sent = len(self.mpstate.mav.sent)
+        # three in a row from a link 4s behind
+        for t in (56000, 56100, 56200):
+            self.boot_time(t)
+        self.boot_time(60500)
+        self.module.idle_task()
+        self.assertEqual(self.module.components[(1, 1)].sequence.expected, 41)
+        self.assertFalse(self.component_information_requested(sent))
+
+    def test_restart_from_reset_flag_finds_metadata_again(self):
+        self.module.mavlink_packet(event_msg(40, 0x0100000a, time_boot_ms=59000))
+        self.connect()
+        sent = len(self.mpstate.mav.sent)
+        self.module.mavlink_packet(types.SimpleNamespace(
+            sequence=65535, flags=RESET, get_type=lambda: 'CURRENT_EVENT_SEQUENCE',
+            get_srcSystem=lambda: 1, get_srcComponent=lambda: 1))
+        self.module.idle_task()
+        self.assertTrue(self.component_information_requested(sent))
+
+    def test_metadata_dropped_when_new_firmware_has_none(self):
+        self.module.mavlink_packet(event_msg(40, 0x0100000a, time_boot_ms=59000))
+        self.connect()
+        self.boot_time(60000)
+        for t in (1500, 2000, 2500):
+            self.boot_time(t)
+        self.module.idle_task()
+        self.module.mavlink_packet(component_information("", 0))
+        self.module.mavlink_packet(event_msg(0, 0x0100000a, time_boot_ms=2600))
+        self.assertEqual(self.lines(), ["Event: Fence enabled", "Event: unknown event 0x0100000a"])
+
+    def test_events_metadata_of_wrong_shape(self):
+        self.module.mavlink_packet(event_msg(0, 0x0100000a))
+        self.connect(metadata={"components": {"1": []}})
+        self.module.mavlink_packet(event_msg(1, 0x0100000a))
+        self.assertEqual(len(self.lines()), 2)
+        self.assertIn("bad metadata", self.lines()[0])
+        self.module.mavlink_packet(event_msg(0, 0x0100000a, sysid=2))
+        self.connect(sysid=2, metadata={"components": []})
+        self.assertIn("unknown event", self.lines()[2])
+
+    def test_general_metadata_of_wrong_shape(self):
+        self.module.mavlink_packet(event_msg(0, 0x0100000a))
+        general = json.dumps({"version": 1, "metadataTypes": [{"type": 4, "uri": 5}]}).encode()
+        self.ftp.files[(1, 1)] = {"@SYS/general_metadata.json": general}
+        self.module.idle_task()
+        self.module.mavlink_packet(component_information(
+            "mftp://@SYS/general_metadata.json", mavproxy_event.metadata_crc(general)))
+        self.module.idle_task()
+        self.ftp.complete()
+        self.module.idle_task()
+        self.assertEqual(self.lines(), ["Event: unknown event 0x0100000a"])
+        # other components still find their metadata
+        self.module.mavlink_packet(event_msg(0, 0x0100000a, sysid=2))
+        self.connect(sysid=2)
+        self.assertEqual(self.lines()[1:], ["Event (2:1): Fence enabled"])
+
+    def test_events_dropped_before_metadata_are_counted(self):
+        del self.mpstate.modules['ftp']
+        for s in range(mavproxy_event.MAX_UNDECODED + 10):
+            self.module.mavlink_packet(event_msg(s, 0x0100000a))
+        self.assertEqual(self.module.components[(1, 1)].sequence.events_lost, 10)
 
     def test_lagging_link_is_not_a_reboot(self):
         self.module.mavlink_packet(event_msg(40, 0x0100000a, time_boot_ms=59000))
@@ -478,7 +604,7 @@ class EventModuleTest(unittest.TestCase):
         self.module.mavlink_packet(event_msg(40, 0x0100000a, time_boot_ms=59000))
         self.connect()
         self.boot_time(60000)
-        for t in (1500, 1550, 1600):
+        for t in (1500, 2000, 2500):
             self.boot_time(t)
         # an old copy, e.g. from a link which stopped and then resumed
         self.module.mavlink_packet(event_msg(40, 0x0100000a, time_boot_ms=59000))
@@ -495,7 +621,7 @@ class EventModuleTest(unittest.TestCase):
         component = self.module.components[(1, 1)]
         self.assertEqual(component.state, 'fetching')
         self.boot_time(60000)
-        for t in (1500, 1550, 1600):
+        for t in (1500, 2000, 2500):
             self.boot_time(t)
         sent = len(self.mpstate.mav.sent)
         self.ftp.complete()

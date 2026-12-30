@@ -66,14 +66,16 @@ REQUEST_TRIES = 5
 MAX_OUT_OF_ORDER = 100
 MAX_UNDECODED = 50
 
-# time_boot_ms in this many consecutive messages from a component going
-# back by more than BOOT_TIME_MARGIN_MS means it rebooted; a redundant
-# link lagging behind another goes back too, but its messages are
-# interleaved with the other link's.  Event timestamps going back by
+# time_boot_ms in this many consecutive messages from a component,
+# spanning at least REBOOT_CONFIRMATION_MS, going back by more than
+# BOOT_TIME_MARGIN_MS means it rebooted; a redundant link lagging behind
+# another goes back too, but its messages are interleaved with the
+# other link's.  Event timestamps going back by
 # more than REBOOT_TIMESTAMP_MARGIN_MS are taken to mean the same, but
 # only for a component which sends nothing else with a time_boot_ms
 BOOT_TIME_MARGIN_MS = 3000
 REBOOT_CONFIRMATIONS = 3
+REBOOT_CONFIRMATION_MS = 1000
 REBOOT_TIMESTAMP_MARGIN_MS = 10000
 
 # the sequence numbers and timestamps of this many recent events are
@@ -132,15 +134,17 @@ class ReceiveSequence(object):
     for those which are missing.
 
     request(first, last) is called to send a REQUEST_EVENT, lost(n)
-    when n events can no longer be had.  Calls returning events return
+    when n events can no longer be had, and restarted(), if given,
+    when the sender's sequence starts again.  Calls returning events return
     those now ready, in order.'''
 
-    def __init__(self, request, lost):
+    def __init__(self, request, lost, restarted=None):
         self.request = request
         self.lost = lost
-        # sequence number to timestamp of recent events shown, or None
-        # for those given up on; kept across reboots, as events after
-        # one reuse the sequence numbers with other timestamps
+        self.restarted = restarted
+        # sequence number to timestamp of recent events shown; kept
+        # across reboots, as events after one reuse the sequence
+        # numbers with other timestamps
         self.history = {}
         self.reset()
         self.events_received = 0
@@ -163,31 +167,34 @@ class ReceiveSequence(object):
         self.request_time = 0
         self.request_tries = 0
 
-    def reboot(self, now):
-        '''the sender rebooted: start its sequence again, with any events
-        held as perhaps from after the reboot'''
-        suspects = [m for (t, m) in self.suspects]
+    def restart(self):
+        '''the sender's sequence starts again'''
         self.reset()
+        if self.restarted is not None:
+            self.restarted()
+
+    def reboot(self, now, boot_ms=None):
+        '''the sender rebooted, boot_ms ago if known: start its sequence
+        again, with any events held which may be from after the reboot'''
+        suspects = [m for (t, m) in self.suspects]
+        if boot_ms is not None:
+            suspects = [m for m in suspects if m.event_time_boot_ms <= boot_ms]
+        suspects.sort(key=lambda m: m.event_time_boot_ms)
+        self.restart()
         ret = []
         for m in suspects:
             ret.extend(self.handle_event(m, now))
         return ret
 
-    def note(self, sequence, time_boot_ms):
-        '''remember an event shown, or given up on if time_boot_ms is None'''
-        self.history.pop(sequence, None)
-        self.history[sequence] = time_boot_ms
-        if len(self.history) > HISTORY_LENGTH:
-            del self.history[next(iter(self.history))]
-
     def seen(self, m):
-        '''true if m is a copy of an event shown or given up on'''
-        if m.sequence not in self.history:
-            return False
-        return self.history[m.sequence] in (None, m.event_time_boot_ms)
+        '''true if m is a copy of an event shown'''
+        return self.history.get(m.sequence) == m.event_time_boot_ms
 
     def deliver(self, m):
-        self.note(m.sequence, m.event_time_boot_ms)
+        self.history.pop(m.sequence, None)
+        self.history[m.sequence] = m.event_time_boot_ms
+        if len(self.history) > HISTORY_LENGTH:
+            del self.history[next(iter(self.history))]
         self.last_time_boot_ms = m.event_time_boot_ms
         self.expected = (self.expected + 1) & 0xFFFF
 
@@ -201,7 +208,7 @@ class ReceiveSequence(object):
                     self.last_time_boot_ms is not None and
                     m.event_time_boot_ms + REBOOT_TIMESTAMP_MARGIN_MS < self.last_time_boot_ms):
                 # nothing else tells us of reboots
-                self.reset()
+                self.restart()
             else:
                 if len(self.suspects) < MAX_OUT_OF_ORDER:
                     self.suspects.append((now, m))
@@ -223,11 +230,17 @@ class ReceiveSequence(object):
     def handle_current_sequence(self, sequence, flags, now):
         ret = []
         if (flags & MAV_EVENT_CURRENT_SEQUENCE_FLAGS_RESET and
-                self.expected is not None):
-            # the sender restarted its sequence.  Only start again if
-            # it has gone back past events we already have
+                self.expected is not None and
+                not self.reboots_from_boot_time):
+            # the sender restarted its sequence.  The flag is set on
+            # each link's first message, so where reboots can be told
+            # from the sender's other messages it is not needed, and a
+            # second link joining late would look like a restart.  Only
+            # start again if it has gone back past events we already
+            # have, or has sent none since (65535, one before the first)
             last_received = (self.expected - 1) & 0xFFFF
-            if sequence != last_received and not sequence_newer(last_received, sequence):
+            if sequence != last_received and (sequence == 0xFFFF or
+                                              not sequence_newer(last_received, sequence)):
                 ret = self.reboot(now)
         if self.expected is None:
             self.expected = (sequence + 1) & 0xFFFF
@@ -266,8 +279,9 @@ class ReceiveSequence(object):
         while self.expected != sequence:
             m = self.out_of_order.pop(self.expected, None)
             if m is None:
+                # a late reply for it is held, and forgotten, as events
+                # from before the next expected are
                 count += 1
-                self.note(self.expected, None)
                 self.expected = (self.expected + 1) & 0xFFFF
             else:
                 ret.append(m)
@@ -330,7 +344,7 @@ class ComponentEvents(object):
         self.module = module
         self.sysid = sysid
         self.compid = compid
-        self.sequence = ReceiveSequence(self.request_events, self.events_lost)
+        self.sequence = ReceiveSequence(self.request_events, self.events_lost, self.sequence_restarted)
         # events received before the metadata needed to show them
         self.undecoded = []
         self.metadata = None
@@ -344,8 +358,12 @@ class ComponentEvents(object):
         self.events_metadata_uri = None
         self.events_metadata_crc = None
         self.last_boot_ms = None
-        # consecutive messages whose time_boot_ms went back
+        # consecutive messages whose time_boot_ms went back, and the
+        # first of their times
         self.boot_time_back = 0
+        self.boot_time_back_first_ms = 0
+        # events dropped as too many arrived before the metadata
+        self.undecoded_dropped = 0
         # metadata to be found again once the download running ends
         self.rediscover = False
 
@@ -361,6 +379,7 @@ class ComponentEvents(object):
 
     def set_unavailable(self, reason):
         self.unavailable = reason
+        self.metadata = None
         self.state = 'done'
         if self.module.event_settings.verbose:
             print("event: no metadata for %s: %s" % (self.name(), reason))
@@ -371,6 +390,10 @@ class ComponentEvents(object):
             if self.metadata is None and self.unavailable is None:
                 if len(self.undecoded) < MAX_UNDECODED:
                     self.undecoded.append(m)
+                else:
+                    self.sequence.events_lost += 1
+                    self.module.warn_once("event: more than %u events from %s before its metadata; dropping them" %
+                                          (MAX_UNDECODED, self.name()))
                 continue
             self.module.display(self, m)
 
@@ -385,17 +408,19 @@ class ComponentEvents(object):
         self.sequence.reboots_from_boot_time = True
         if (self.last_boot_ms is not None and
                 time_boot_ms + BOOT_TIME_MARGIN_MS < self.last_boot_ms):
+            if self.boot_time_back == 0:
+                self.boot_time_back_first_ms = time_boot_ms
             self.boot_time_back += 1
-            if self.boot_time_back < REBOOT_CONFIRMATIONS:
+            if (self.boot_time_back < REBOOT_CONFIRMATIONS or
+                    time_boot_ms - self.boot_time_back_first_ms < REBOOT_CONFIRMATION_MS):
                 return
-            self.rebooted(now)
+            self.receive(self.sequence.reboot(now, time_boot_ms))
         self.boot_time_back = 0
         self.last_boot_ms = time_boot_ms
 
-    def rebooted(self, now):
-        self.receive(self.sequence.reboot(now))
-        # it may have new firmware, and so new metadata.  Events are
-        # shown with the old metadata until the new arrives
+    def sequence_restarted(self):
+        # the component may have new firmware, and so new metadata.
+        # Events are shown with the old metadata until the new arrives
         self.rediscover = True
 
     def start_discovery(self):
@@ -496,18 +521,27 @@ class ComponentEvents(object):
         if len(entries) == 0:
             self.set_unavailable("no events metadata")
             return
-        self.events_metadata_uri = entries[0].get("uri")
-        self.events_metadata_crc = entries[0].get("fileCrc")
+        uri = entries[0].get("uri")
+        crc = entries[0].get("fileCrc")
+        if not isinstance(uri, str) or not isinstance(crc, (int, type(None))):
+            self.set_unavailable("bad events entry in general metadata")
+            return
+        self.events_metadata_uri = uri
+        self.events_metadata_crc = crc
         self.state = 'fetch-events'
         self.tries = 0
         self.next_attempt = 0
 
     def events_metadata_fetched(self, contents):
         try:
-            self.metadata = load_metadata(contents)
+            metadata = load_metadata(contents)
         except Exception as e:
             self.set_unavailable("bad events metadata: %s" % e)
             return
+        if not isinstance(metadata, dict) or not isinstance(metadata.get("components"), dict):
+            self.set_unavailable("bad events metadata: no components")
+            return
+        self.metadata = metadata
         self.state = 'done'
         self.flush_undecoded()
 
@@ -704,7 +738,11 @@ class event(mp_module.MPModule):
         prefix = "Event: "
         if not self.is_target(component):
             prefix = "Event (%s): " % component.name()
-        found = component.find_event(m.id)
+        try:
+            found = component.find_event(m.id)
+        except (AttributeError, TypeError) as e:
+            self.show(level, "%sevent 0x%08x: bad metadata (%s)" % (prefix, m.id, e))
+            return
         if found is None:
             self.show(level, "%sunknown event 0x%08x" % (prefix, m.id))
             return
