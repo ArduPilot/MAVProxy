@@ -162,7 +162,7 @@ class WPModule(mission_item_protocol.MissionItemProtocolModule):
             print("usage: wp moverelhome WPNUM dist bearing")
             return
         idx = int(args[0])
-        if idx < 1 or idx > self.wploader.count():
+        if not self.good_item_num_to_manipulate(idx):
             print("Invalid wp number %u" % idx)
             return
         dist = float(args[1])
