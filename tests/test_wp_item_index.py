@@ -44,6 +44,14 @@ class WPItemIndexTests(unittest.TestCase):
         self.wp.cmd_changealt(['4', '50'])
         self.master.mav.mission_write_partial_list_send.assert_not_called()
 
+    def test_moverelhome_past_the_end(self):
+        self.wp.get_WP0 = mock.Mock(return_value=self.wp.wploader.wp(0))
+        self.wp.cmd_moverelhome(['4', '100', '0'])
+        self.master.mav.mission_write_partial_list_send.assert_not_called()
+        # the last waypoint can still be moved
+        self.wp.cmd_moverelhome(['3', '100', '0'])
+        self.master.mav.mission_write_partial_list_send.assert_called_once()
+
     def test_rally_last_point_still_valid(self):
         rally = mavproxy_rally.RallyModule.__new__(mavproxy_rally.RallyModule)
         rally.mpstate = self.wp.mpstate
