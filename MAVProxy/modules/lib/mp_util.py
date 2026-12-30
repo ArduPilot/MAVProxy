@@ -1094,3 +1094,15 @@ def import_cv2():
             "opencv (cv2) is not usable: %s. If numpy was upgraded then the "
             "installed opencv may be built for the previous numpy; try "
             "'pip install -U opencv-python'" % ex)
+
+
+def link_for_system(mpstate, sysid):
+    '''the link to talk to a system on: the selected link if the system
+    has been heard on it, else the link its heartbeat was last heard on.
+    A system's state does not say which of its components was heard, so
+    following the newest heartbeat could move requests for an autopilot
+    to a link which only reaches its companion computer'''
+    selected = mpstate.master()
+    if selected is not None and sysid in getattr(selected, 'sysid_state', {}):
+        return selected
+    return mpstate.master(sysid)
