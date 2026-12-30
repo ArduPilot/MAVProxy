@@ -1032,9 +1032,14 @@ on'''
                 return
             self.ftp_callback(fh, callback)
 
+        def download_progress(fh, total_size):
+            # the count shown is for the vehicle now targeted
+            if target == (self.target_system, self.target_component):
+                self.ftp_callback_progress(fh, total_size)
+
         ftp.cmd_get([self.mission_ftp_name()],
                     callback=download_done,
-                    callback_progress=self.ftp_callback_progress,
+                    callback_progress=download_progress,
                     target_system=target[0], target_component=target[1])
 
     def ftp_callback_progress(self, fh, total_size):

@@ -322,6 +322,15 @@ class EditorFTPTests(unittest.TestCase):
         data = self.ftp.cmd_put.call_args.kwargs['fh'].getvalue()
         self.assertEqual(struct.unpack('<HHHHH', data), (0x763d, 0, 0, 0, 0))
 
+    def test_mission_progress_after_vehicle_switch_is_ignored(self):
+        self.wp.ftp_count = None
+        self.wp.wp_ftp_download([])
+        progress = self.ftp.cmd_get.call_args.kwargs['callback_progress']
+        self.state.settings.target_system = 2
+        progress(io.BytesIO(struct.pack('<HHHHH', 0x763d, 0, 0, 0, 7)), 10)
+        self.assertIsNone(self.wp.ftp_count)
+        self.state.console.set_status.assert_not_called()
+
     def test_parameter_fetch_after_vehicle_switch_is_discarded(self):
         self.run_param_event(ph_event.PEE_FETCH, use_ftp=True)
         callback = self.ftp.cmd_get.call_args.kwargs['callback']
