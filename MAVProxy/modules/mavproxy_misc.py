@@ -156,6 +156,10 @@ class MiscModule(mp_module.MPModule):
     def qnh_estimate(self):
         '''estimate QNH pressure from GPS altitude and scaled pressure'''
         alt_gps = self.master.field('GPS_RAW_INT', 'alt', 0) * 0.001
+        if alt_gps == 0:
+            alt_gps = self.master.field('GNSS[0]', 'height_above_geoid', 0)
+            if math.isnan(alt_gps):
+                alt_gps = 0
         pressure2 = self.master.field('SCALED_PRESSURE', 'press_abs', 0)
         temp = self.ground_temperature() + 273.15
         pressure1 = pressure2 / math.exp(math.log(1.0 - (alt_gps / (153.8462 * temp))) / 0.190259)
