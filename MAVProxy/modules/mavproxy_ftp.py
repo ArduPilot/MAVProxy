@@ -70,6 +70,10 @@ MAX_NETWORK_BATCH = 1200
 # longer than ArduPilot's FTP session expiry and prevents a stale reply or
 # request being routed to a new operation after the uint8 session ID wraps.
 SESSION_REUSE_DELAY = 30.0
+# PX4 releases a file nobody closed after 10 s without requests
+SERVER_IDLE_TIME = 11.0
+# more than the replies PX4 can stream ahead of the last request
+SEQ_WINDOW = 4096
 
 # the server null terminates the last byte of its name buffer, so a name
 # filling the payload exactly would be silently truncated
@@ -122,6 +126,16 @@ class FTP_OP:
         return ret
 
 
+def same_target(a, b):
+    '''compare (system, component) pairs, where zero matches any ID'''
+    return all(x == y or 0 in (x, y) for x, y in zip(a, b))
+
+
+def seq_step(seq, reference):
+    '''signed distance from the reference to a uint16 sequence number'''
+    return (seq - reference + 32768) % 65536 - 32768
+
+
 class WriteQueue:
     def __init__(self, ofs, size):
         self.ofs = ofs
@@ -152,6 +166,11 @@ class FTPWorker(mp_module.MPModule):
         self.ftp_settings = manager.ftp_settings
         self.seq = 0
         self.session = session
+        # own number of this operation, stays when the server assigns another session
+        self.client_session = session
+        self.server_source = None
+        self.newest_seq = 0
+        self.progress = 0
         # MPModule.target_system/target_component follow the live global
         # selection.  An FTP operation must stay with the vehicle against
         # which it was submitted, including while it waits in the queue.
@@ -227,17 +246,45 @@ class FTPWorker(mp_module.MPModule):
         self.last_op_reply = False
         self.request_retries = 0
 
+    def target(self):
+        return (self.ftp_target_system, self.ftp_target_component)
+
+    def awaiting_open_reply(self):
+        '''true while an open or create request is unanswered'''
+        return (self.last_op is not None and not self.last_op_reply and
+                self.last_op.opcode in (OP_OpenFileRO, OP_CreateFile))
+
+    def open_reply(self):
+        '''sequence number and opcode which the reply to the open must carry'''
+        return ((self.last_op.seq + 1) % 65536, self.last_op.opcode)
+
+    def server_assigned(self):
+        return self.server_source is not None
+
+    def track_sequence(self, seq):
+        '''note a sequence number, false if it belongs to another operation'''
+        step = seq_step(seq, self.newest_seq)
+        if self.progress + step < 1 or step >= SEQ_WINDOW:
+            return False
+        if step > 0:
+            self.newest_seq = seq
+            self.progress += step
+        return True
+
     def prepare_send(self, op, preserve_seq=False):
         '''prepare a request and update protocol state as if it was sent'''
         if not preserve_seq:
-            op.seq = self.seq
+            op.seq = self.manager.next_seq
         payload = op.pack()
         plen = len(payload)
         if plen < MAX_Payload + HDR_Len:
             payload.extend(bytearray([0]*((HDR_Len+MAX_Payload)-plen)))
         now = time.time()
         if not preserve_seq:
-            self.seq = (self.seq + 1) % 256
+            self.seq = (op.seq + 1) % 65536
+            self.manager.next_seq = self.seq
+            self.progress += (self.seq - self.newest_seq) % 65536
+            self.newest_seq = self.seq
             self.request_retries = 0
             self.send_times[op.seq] = now
         else:
@@ -294,6 +341,9 @@ class FTPWorker(mp_module.MPModule):
         if self.done:
             return
         self.done = True
+        self.manager.note_cancelled_open(self)
+        if self.session_waiting:
+            self.manager.forget_refusals(self.target())
         self.transfer_active = False
         if self.crccmp_dest is not None:
             print("crccmp: aborted")
@@ -912,7 +962,7 @@ class FTPWorker(mp_module.MPModule):
 
     def handle_terminate_reply(self, op):
         '''complete an upload only after its matching close acknowledgement'''
-        if not self.write_closing or op.seq != (self.last_op.seq + 1) % 256:
+        if not self.write_closing or op.seq != (self.last_op.seq + 1) % 65536:
             return
         try:
             if op.opcode == OP_Ack:
@@ -1263,7 +1313,7 @@ class FTPWorker(mp_module.MPModule):
 
             op = self.op_parse(m)
             if self.write_closing and (op.req_opcode != OP_TerminateSession or
-                                       op.seq != (self.last_op.seq + 1) % 256):
+                                       op.seq != (self.last_op.seq + 1) % 65536):
                 # Late data replies must not restart writes or postpone the
                 # close timeout while the server is validating the file.
                 return
@@ -1273,18 +1323,21 @@ class FTPWorker(mp_module.MPModule):
                 print("< %s dt=%.2f" % (op, dt))
             self.last_op_time = now
 
-            request_seq = (op.seq - 1) % 256
+            request_seq = (op.seq - 1) % 65536
             sent = self.send_times.pop(request_seq, None)
             if sent is not None:
                 self.update_rtt(now - sent)
 
             if op.opcode == OP_Nack and op.payload is not None and \
                len(op.payload) == 1 and op.payload[0] == ERR_NoSessionsAvailable:
+                if self.session_waiting:
+                    return
                 # Another client may also be using the server, so the local
                 # concurrency cap is not sufficient on its own.  Keep this
                 # operation intact and retry instead of failing its callback.
                 self.session_waiting = True
                 self.last_op_time = now
+                self.manager.note_refusal(self.manager.reply_source(m, self), now)
                 if not self.session_wait_reported:
                     print("FTP: no sessions available, waiting to retry")
                     self.session_wait_reported = True
@@ -1292,8 +1345,12 @@ class FTPWorker(mp_module.MPModule):
 
             if self.last_op is not None and \
                op.req_opcode == self.last_op.opcode and \
-               op.seq == (self.last_op.seq + 1) % 256:
+               op.seq == (self.last_op.seq + 1) % 65536:
                 self.last_op_reply = True
+                self.manager.forget_refusals(self.target())
+                if op.opcode == OP_Ack and op.req_opcode in (OP_OpenFileRO, OP_CreateFile) and \
+                   not self.server_assigned():
+                    self.manager.note_session_kept(self.manager.reply_source(m, self))
             if op.req_opcode in [OP_ListDirectory,
                                  OP_ListDirectoryWithTime]:
                 self.handle_list_reply(op, m)
@@ -1356,7 +1413,9 @@ class FTPWorker(mp_module.MPModule):
         now = time.time()
 
         if self.session_waiting:
-            if now - self.last_op_time >= self.retry_timeout():
+            if now - self.last_op_time >= self.retry_timeout() and \
+               not self.manager.server_busy(self.target()) and \
+               not self.manager.server_needs_pause(self.target(), now):
                 self.session_waiting = False
                 if self.last_op.opcode == OP_OpenFileRO:
                     self.op_start = now
@@ -1478,7 +1537,8 @@ class FTPModule(mp_module.MPModule):
         # A previous process can leave delayed packets or a cached reply on a
         # poor link. Starting every process at session zero can then turn a
         # stale CreateFile ACK into writes against a closed server session.
-        self.next_session = random.SystemRandom().randrange(256)
+        # Not zero, so that it differs from the session PX4 assigns.
+        self.next_session = random.SystemRandom().randrange(1, 256)
         self.warned_component = False
         self.loss_rng = random.Random()
         self.active_loss_seed = None
@@ -1488,6 +1548,15 @@ class FTPModule(mp_module.MPModule):
         self.last_tx_deadline = 0.0
         self.last_rx_deadline = 0.0
         self.retired_sessions = {}
+        # targets which assign their own session IDs, such as PX4
+        self.server_assigned_targets = set()
+        # targets which keep the requested session ID, such as ArduPilot
+        self.session_keeping_targets = set()
+        # one counter for all targets, random so that two MAVProxys differ
+        self.next_seq = random.SystemRandom().randrange(65536)
+        self.cancelled_opens = []
+        # first and last time a target refused to open a file
+        self.refusals = {}
 
     def packet_lost(self, direction):
         '''Return true when the configured link simulator drops a packet.'''
@@ -1617,21 +1686,93 @@ class FTPModule(mp_module.MPModule):
             session = m.payload[2]
         except (IndexError, TypeError):
             return None
-        worker = self.workers.get(session)
-        if worker is None:
-            return None
         try:
-            source_system = m.get_srcSystem()
-            source_component = m.get_srcComponent()
+            source = (m.get_srcSystem(), m.get_srcComponent())
         except AttributeError:
             # Retain compatibility with synthetic/older message wrappers that
             # do not expose source accessors.
+            return self.workers.get(session)
+        worker = self.workers.get(session)
+        if worker is not None and not worker.server_assigned() and same_target(worker.target(), source):
             return worker
-        if worker.ftp_target_system not in (0, source_system):
+        for worker in self.workers.values():
+            if worker.server_source == source and worker.session == session:
+                if not worker.track_sequence(m.payload[0] | m.payload[1] << 8):
+                    return None
+                if seq_step(worker.newest_seq, self.next_seq) > 0:
+                    self.next_seq = worker.newest_seq
+                return worker
+        return self._adopt_server_session(m, session, source)
+
+    def _adopt_server_session(self, m, session, source):
+        '''match an open/create ACK whose session ID was chosen by the server'''
+        seq, _, opcode, _, req_opcode = struct.unpack("<HBBBB", bytearray(m.payload[0:6]))
+        if opcode != OP_Ack or req_opcode not in (OP_OpenFileRO, OP_CreateFile):
             return None
-        if worker.ftp_target_component not in (0, source_component):
+        reply = (seq, req_opcode)
+        opening = [worker for worker in self.workers.values()
+                   if same_target(worker.target(), source) and worker.awaiting_open_reply() and
+                   not worker.session_waiting]
+        worker = next((worker for worker in opening if worker.open_reply() == reply), None)
+        cancelled = worker is None and any(
+            same_target(target, source) and expected == reply and session != client_session
+            for target, expected, client_session in self.cancelled_opens)
+        if worker is None and not cancelled:
             return None
+        self.server_assigned_targets.add(source)
+        self.session_keeping_targets.discard(source)
+        if cancelled or len(opening) > 1:
+            # the single session may belong to any of them, so close it and open one by one
+            self.close_server_session(source, session)
+            for other in opening:
+                other.session_waiting = True
+            return None
+        worker.newest_seq, worker.progress = seq, 1
+        worker.session = session
+        worker.server_source = source
         return worker
+
+    def close_server_session(self, target, session):
+        closer = FTPWorker(self, session, *target)
+        closer.send(FTP_OP(0, session, OP_TerminateSession, 0, 0, 0, 0, None))
+
+    def note_cancelled_open(self, worker):
+        if worker.awaiting_open_reply() and not worker.session_waiting:
+            self.cancelled_opens.append((worker.target(), worker.open_reply(), worker.client_session))
+            del self.cancelled_opens[:-10]
+
+    def reply_source(self, m, worker):
+        try:
+            return (m.get_srcSystem(), m.get_srcComponent())
+        except AttributeError:
+            return worker.target()
+
+    def note_session_kept(self, source):
+        self.session_keeping_targets.add(source)
+        self.server_assigned_targets.discard(source)
+
+    def note_refusal(self, source, now):
+        first, _ = self.refusals.get(source, (now, now))
+        self.refusals[source] = (first, now)
+
+    def forget_refusals(self, target):
+        for source in [source for source in self.refusals if same_target(source, target)]:
+            del self.refusals[source]
+
+    def assigns_sessions(self, target):
+        return any(same_target(target, known) for known in self.server_assigned_targets)
+
+    def server_busy(self, target):
+        '''true if the target has only one session at a time and it is in use'''
+        return self.assigns_sessions(target) and any(
+            same_target(worker.target(), target) and not worker.session_waiting
+            for worker in self.workers.values())
+
+    def server_needs_pause(self, target, now):
+        '''true while requests would stop PX4 from closing an abandoned file'''
+        return any(now - last < SERVER_IDLE_TIME and source not in self.session_keeping_targets and
+                   (source in self.server_assigned_targets or last - first > SERVER_IDLE_TIME)
+                   for source, (first, last) in self.refusals.items() if same_target(source, target))
 
     def cmd_ftp(self, args):
         '''FTP operations'''
@@ -1665,7 +1806,7 @@ class FTPModule(mp_module.MPModule):
         }
         for _ in range(256):
             session = self.next_session
-            self.next_session = (self.next_session + 1) % 256
+            self.next_session = self.next_session % 255 + 1
             if session not in self.workers and \
                session not in self.retired_sessions:
                 return session
@@ -1712,7 +1853,7 @@ class FTPModule(mp_module.MPModule):
             'target_component': self.target_component if target_component is None else target_component,
         }
         limit = self._session_limit()
-        if len(self.workers) >= limit:
+        if len(self.workers) >= limit or self._operation_blocked(operation):
             self.pending.append(operation)
             print("FTP: queued %s (%u sessions active)" %
                   (name, len(self.workers)))
@@ -1721,22 +1862,33 @@ class FTPModule(mp_module.MPModule):
 
     def worker_done(self, worker):
         '''Forget a completed worker and start the oldest queued operation.'''
-        if self.workers.get(worker.session) is worker:
-            del self.workers[worker.session]
+        if self.workers.get(worker.client_session) is worker:
+            del self.workers[worker.client_session]
+            if worker.server_assigned():
+                # replies still on the way must not match the next operation
+                self.next_seq = (self.next_seq + SEQ_WINDOW) % 65536
             deadline = time.monotonic() + SESSION_REUSE_DELAY
             # A configured lag can exceed the normal network quarantine.  Do
             # not reuse the ID before its delayed TerminateSession is sent.
             for queued_deadline, _, queued_worker, _ in self.tx_delay_queue:
                 if queued_worker is worker:
                     deadline = max(deadline, queued_deadline + 1.0)
-            self.retired_sessions[worker.session] = deadline
+            self.retired_sessions[worker.client_session] = deadline
         self._start_pending()
+
+    def _operation_blocked(self, operation):
+        target = (operation['target_system'], operation['target_component'])
+        return self.server_busy(target) or self.server_needs_pause(target, time.time())
 
     def _start_pending(self):
         '''Start queued work when both a slot and a safe session ID exist.'''
         limit = self._session_limit()
-        while self.pending and len(self.workers) < limit:
-            operation = self.pending.pop(0)
+        while len(self.workers) < limit:
+            operation = next((op for op in self.pending
+                              if not self._operation_blocked(op)), None)
+            if operation is None:
+                break
+            self.pending.remove(operation)
             if self._launch(operation) is None:
                 break
 
@@ -1880,14 +2032,14 @@ class FTPModule(mp_module.MPModule):
         now = time.monotonic()
         while self.tx_delay_queue and self.tx_delay_queue[0][0] <= now:
             _, _, worker, args = heapq.heappop(self.tx_delay_queue)
-            active = self.workers.get(worker.session) is worker
+            active = self.workers.get(worker.client_session) is worker
             terminal = all(payload[3] == OP_TerminateSession
                            for payload in args[-1])
             if active or terminal:
                 self._transmit_payloads(*args)
         while self.rx_delay_queue and self.rx_delay_queue[0][0] <= now:
             _, _, worker, m = heapq.heappop(self.rx_delay_queue)
-            if self.workers.get(worker.session) is worker:
+            if self.workers.get(worker.client_session) is worker:
                 worker.mavlink_packet(m)
         for worker in list(self.workers.values()):
             worker.idle_task()
