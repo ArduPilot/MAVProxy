@@ -641,9 +641,12 @@ class LinkModule(mp_module.MPModule):
 
     def emit_accumulated_statustext(self, key, id, pending):
         out = pending.accumulated_statustext()
-        if out != self.status.last_apm_msg or time.time() > self.status.last_apm_msg_time+2:
+        # an interval of zero disables de-duplication
+        interval = self.settings.statustext_dedup_interval
+        if (interval <= 0 or
+                out != self.status.last_apm_msg or
+                time.time() > self.status.last_apm_msg_time + interval):
             (fg, bg) = self.colors_for_severity(pending.severity)
-            out = pending.accumulated_statustext()
             self.mpstate.console.writeln("AP: %s" % out, bg=bg, fg=fg)
             self.status.last_apm_msg = out
             self.status.last_apm_msg_time = time.time()
