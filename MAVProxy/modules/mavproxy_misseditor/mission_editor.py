@@ -70,7 +70,12 @@ class MissionEditorEventThread(threading.Thread):
     def master(self):
         '''access master mavlink connection'''
         return self.mp_misseditor.mpstate.master()
-    
+
+    def param_set(self, name, value):
+        '''set a parameter through the param module, which waits for the
+        vehicle's reply on the main thread'''
+        self.module('param').cmd_param(['set', name, str(value)])
+
     def run(self):
         while not self.time_to_quit:
             queue_access_start_time = time.time()
@@ -115,7 +120,7 @@ class MissionEditorEventThread(threading.Thread):
                         self.mp_misseditor.gui_event_queue_lock.release()
 
                     elif event_type == me_event.MEE_SET_WP_RAD:
-                        self.mp_misseditor.param_set('WP_RADIUS',event.get_arg("rad"))
+                        self.param_set('WP_RADIUS', event.get_arg("rad"))
 
                     elif event_type == me_event.MEE_GET_LOIT_RAD:
                         loiter_radius = self.module('param').mav_param.get('WP_LOITER_RAD')
@@ -131,14 +136,7 @@ class MissionEditorEventThread(threading.Thread):
                         if (loit_rad is None):
                             continue
 
-                        self.mp_misseditor.param_set('WP_LOITER_RAD', loit_rad)
-
-                        #need to redraw rally points
-                        # Don't understand why this rally refresh isn't lagging...
-                        # likely same reason why "timeout setting WP_LOITER_RAD"
-                        #comes back:
-                        #TODO: fix timeout issue
-                        self.module('rally').set_last_change(time.time())
+                        self.param_set('WP_LOITER_RAD', loit_rad)
 
                     elif event_type == me_event.MEE_GET_WP_DEFAULT_ALT:
                         self.mp_misseditor.gui_event_queue_lock.acquire()

@@ -190,3 +190,41 @@ def test_new_read_survives_older_completion_waiting_for_gui(backend):
     assert [event.get_arg('read_id') for event in results] == [1, 2]
     assert [event.get_arg('wploader').count() for event in results] == [0, 1]
     assert not backend.editor.reading_mission
+
+
+@pytest.mark.parametrize('kind, rad, command', [
+    (me_event.MEE_SET_WP_RAD, 90.0, ['set', 'WP_RADIUS', '90.0']),
+    # the CW box sends the radius with its sign changed
+    (me_event.MEE_SET_LOIT_RAD, -60.0, ['set', 'WP_LOITER_RAD', '-60.0']),
+])
+def test_radius_boxes_set_the_parameter(backend, kind, rad, command):
+    param = SimpleNamespace(cmd_param=mock.Mock())
+    backend.state.public_modules['param'] = param
+    backend.process(kind, rad=rad)
+    param.cmd_param.assert_called_once_with(command)
+
+
+def test_loiter_circles_are_redrawn_when_the_radius_changes(backend):
+    '''the vehicle can answer long after the radius was set, and the draft
+    does not change when it does'''
+    from MAVProxy.modules import mavproxy_map
+    from MAVProxy.modules.mavproxy_map import mp_slipmap
+    params = {'WP_LOITER_RAD': 60.0}
+    backend.state.functions.get_mav_param = lambda name, default=None: params.get(name, default)
+    with mock.patch.object(mp_slipmap, 'MPSlipMap'):
+        display = mavproxy_map.MapModule(backend.state)
+    draft = mission(3)
+    draft.wp(2).command = mavutil.mavlink.MAV_CMD_NAV_LOITER_UNLIM
+    backend.process(me_event.MEE_MAP_MISSION, wploader=draft)
+
+    def circles():
+        display.map.add_object.reset_mock()
+        display.idle_task()
+        return [call.args[0].radius for call in display.map.add_object.call_args_list
+                if isinstance(call.args[0], mp_slipmap.SlipCircle)]
+
+    assert circles() == [60.0]
+    assert circles() == []
+    params['WP_LOITER_RAD'] = 90.0
+    assert circles() == [90.0]
+    assert circles() == []
