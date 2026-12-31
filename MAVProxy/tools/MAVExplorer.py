@@ -110,6 +110,8 @@ class MEState(object):
         self.settings = MPSettings(
             [ MPSetting('marker', str, '+', 'data marker', tab='Graph'),
               MPSetting('condition', str, None, 'condition'),
+              MPSetting('source_system', int, None, 'TLog source system ID (None for all)'),
+              MPSetting('source_component', int, None, 'TLog source component ID (None for all)'),
               MPSetting('xaxis', str, None, 'xaxis'),
               MPSetting('linestyle', str, None, 'linestyle'),
               MPSetting('show_flightmode', int, 1, 'show flightmode'),

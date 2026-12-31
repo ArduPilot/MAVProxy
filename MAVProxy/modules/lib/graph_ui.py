@@ -35,6 +35,8 @@ class Graph_UI(object):
             self.mg.set_max_message_rate(self.mestate.settings.max_rate)
         self.mg.set_marker(self.mestate.settings.marker)
         self.mg.set_condition(self.mestate.settings.condition)
+        self.mg.set_source_filter(self.mestate.settings.source_system,
+                                  self.mestate.settings.source_component)
         self.mg.set_xaxis(self.mestate.settings.xaxis)
         self.mg.set_linestyle(self.mestate.settings.linestyle)
         self.mg.set_show_flightmode(self.mestate.settings.show_flightmode)
