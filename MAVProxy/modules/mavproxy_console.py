@@ -56,6 +56,10 @@ class ConsoleModule(mp_module.MPModule):
         self.speed = 0
         self.max_link_num = 0
         self.last_sys_status_health = 0
+        # (sysid, compid) of vehicles which have sent NAV_CONTROLLER_OUTPUT
+        # setpoint flags; a zero from them means "no setpoints"
+        self.nav_setpoint_senders = set()
+        self.nav_setpoint_row_shown = False
         self.last_sys_status_errors_announce = 0
         self.last_ekf_status_report = {}  # (sysid, compid) -> time EKF_STATUS_REPORT was last received
         self.user_added = {}
@@ -768,20 +772,117 @@ class ConsoleModule(mp_module.MPModule):
     def handle_nav_controller_output(self, msg):
             self.console.set_status('WPDist', 'Distance %s' % self.dist_string(msg.wp_dist))
             self.console.set_status('WPBearing', 'Bearing %u' % msg.target_bearing)
-            if msg.alt_error > 0:
-                alt_error_sign = "(L)"
-            else:
-                alt_error_sign = "(H)"
-            if msg.aspd_error > 0:
-                aspd_error_sign = "(L)"
-            else:
-                aspd_error_sign = "(H)"
-            if math.isnan(msg.alt_error):
+
+            # setpoint_flags is a MAVLink2 extension; older pymavlink
+            # does not have it at all.  new_sender implies a pymavlink
+            # which has it
+            flags = getattr(msg, 'setpoint_flags', 0)
+            sender = (msg.get_srcSystem(), msg.get_srcComponent())
+            if flags != 0:
+                self.nav_setpoint_senders.add(sender)
+            new_sender = sender in self.nav_setpoint_senders
+
+            if new_sender and self.is_mavlink1_frame(msg):
+                # a MAVLink 1 frame has no room for the setpoint fields, so
+                # its zero flags say nothing (the vehicle may be sending on
+                # a MAVLink 1 and a MAVLink 2 link at once).  Leave AltError,
+                # AspdError and the setpoints as the last MAVLink 2 frame
+                # left them
+                return
+
+            if new_sender and not (flags & mavutil.mavlink.NAV_CONTROLLER_SETPOINT_FLAGS_NAV_ALT_VALID):
+                # no altitude setpoint, so alt_error means nothing
+                alt_error = "--"
+            elif math.isnan(msg.alt_error):
                 alt_error = "NaN"
             else:
-                alt_error = "%s%s" % (self.height_string(msg.alt_error), alt_error_sign)
+                alt_error = "%s%s" % (self.height_string(msg.alt_error), "(L)" if msg.alt_error > 0 else "(H)")
             self.console.set_status('AltError', 'AltError %s' % alt_error)
-            self.console.set_status('AspdError', 'AspdError %s%s' % (self.speed_string(msg.aspd_error*0.01), aspd_error_sign))
+
+            # aspd_error's units depend on the sender (ArduPilot: cm/s);
+            # speed_error replaces it whenever NAV_SPEED_VALID is set.  flags
+            # is only non-zero with a pymavlink which knows the flag names
+            if not new_sender:
+                aspd_error = msg.aspd_error * 0.01
+            elif (flags & mavutil.mavlink.NAV_CONTROLLER_SETPOINT_FLAGS_NAV_SPEED_VALID and
+                  msg.speed_type in (mavutil.mavlink.NAV_CONTROLLER_SPEED_TYPE_EQUIVALENT_AIRSPEED,
+                                     mavutil.mavlink.NAV_CONTROLLER_SPEED_TYPE_TRUE_AIRSPEED)):
+                aspd_error = msg.speed_error
+            else:
+                aspd_error = None
+            if aspd_error is None:
+                self.console.set_status('AspdError', 'AspdError --')
+            elif math.isnan(aspd_error):
+                # the sender does not know its current airspeed
+                self.console.set_status('AspdError', 'AspdError NaN')
+            else:
+                self.console.set_status('AspdError', 'AspdError %s%s' % (self.speed_string(aspd_error),
+                                                                        "(L)" if aspd_error > 0 else "(H)"))
+
+            if new_sender:
+                self.show_nav_setpoints(msg, flags)
+            elif self.nav_setpoint_row_shown:
+                # the primary vehicle changed to one which does not send them
+                for name in 'NavHdg', 'NavCrs', 'NavAlt', 'NavSpd':
+                    self.console.set_status(name, '', row=4)
+                self.nav_setpoint_row_shown = False
+
+    @staticmethod
+    def is_mavlink1_frame(msg):
+        '''true if msg arrived in a MAVLink 1 frame, which carries no
+        extension fields'''
+        buf = msg.get_msgbuf()
+        return bool(buf) and buf[0] == mavutil.mavlink.PROTOCOL_MARKER_V1
+
+    def show_nav_setpoints(self, msg, flags):
+            '''show NAV_CONTROLLER_OUTPUT's setpoint fields; "--" where not valid'''
+            self.nav_setpoint_row_shown = True
+            m = mavutil.mavlink
+
+            # angles are in centidegrees; outside 0..35999 they are not
+            # valid: hidden, not wrapped
+            text = '--'
+            if flags & m.NAV_CONTROLLER_SETPOINT_FLAGS_NAV_HEADING_VALID and 0 <= msg.nav_heading <= 35999:
+                text = '%3u' % (msg.nav_heading // 100)
+            self.console.set_status('NavHdg', 'NavHdg %s' % text, row=4)
+
+            text = '--'
+            if flags & m.NAV_CONTROLLER_SETPOINT_FLAGS_NAV_COURSE_VALID and 0 <= msg.nav_course <= 35999:
+                text = '%3u' % (msg.nav_course // 100)
+            self.console.set_status('NavCrs', 'NavCrs %s' % text, row=4)
+
+            text = '--'
+            if not (flags & m.NAV_CONTROLLER_SETPOINT_FLAGS_NAV_ALT_VALID):
+                pass
+            elif flags & m.NAV_CONTROLLER_SETPOINT_FLAGS_ALTITUDE_ABOVE_TERRAIN:
+                text = '%s AGL' % self.height_string(msg.nav_alt)
+            else:
+                # nav_alt is AMSL; show it relative to home, as Alt is
+                gpi = self.master.messages.get('GLOBAL_POSITION_INT', None)
+                if gpi is not None:
+                    home_amsl = (gpi.alt - gpi.relative_alt) * 1.0e-3
+                    text = self.height_string(msg.nav_alt - home_amsl)
+            self.console.set_status('NavAlt', 'NavAlt %s' % text, row=4)
+
+            text = '--'
+            if flags & m.NAV_CONTROLLER_SETPOINT_FLAGS_NAV_SPEED_VALID:
+                speed_types = {
+                    m.NAV_CONTROLLER_SPEED_TYPE_EQUIVALENT_AIRSPEED: 'EAS',
+                    m.NAV_CONTROLLER_SPEED_TYPE_TRUE_AIRSPEED: 'TAS',
+                    m.NAV_CONTROLLER_SPEED_TYPE_GROUNDSPEED: 'GS',
+                    m.NAV_CONTROLLER_SPEED_TYPE_SPEED_THROUGH_WATER: 'STW',
+                }
+                text = self.speed_string(abs(msg.nav_speed))
+                if msg.nav_speed < 0:
+                    text += ' rev'
+                text += ' ' + speed_types.get(msg.speed_type, '?')
+                # NAV_SPEED_VALID also covers speed_error, NaN if the sender
+                # does not know its current speed
+                if math.isnan(msg.speed_error):
+                    text += ' (err NaN)'
+                else:
+                    text += ' (err %s)' % self.speed_string(msg.speed_error)
+            self.console.set_status('NavSpd', 'NavSpd %s' % text, row=4)
 
     def handle_param_value(self, msg):
             rec, tot = self.module('param').param_status()
