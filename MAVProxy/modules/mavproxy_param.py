@@ -397,6 +397,13 @@ class ParamState:
             done = min(int(total_size / per_entry_size), self.ftp_count-1)
             self.mpstate.console.set_status('Params', 'Param %u/%u' % (done, self.ftp_count))
 
+    def defaults_file(self):
+        '''the file this vehicle's default parameters are saved in, named
+        like its parameter file so each vehicle has its own'''
+        if self.parm_file == 'mav.parm':
+            return 'defaults.parm'
+        return self.parm_file.replace('mav_', 'defaults_', 1)
+
     def ftp_callback(self, fh, callback=None):
         '''callback from ftp fetch of parameters'''
         self.ftp_started = False
@@ -452,7 +459,7 @@ class ParamState:
                 name = str(name.decode('utf-8'))
                 self.default_params[name] = v
             if self.logdir:
-                defaults_path = os.path.join(self.logdir, "defaults.parm")
+                defaults_path = os.path.join(self.logdir, self.defaults_file())
                 self.default_params.save(defaults_path, '*', verbose=False)
                 print("Saved %u defaults to %s" % (len(pdata.defaults), defaults_path))
 

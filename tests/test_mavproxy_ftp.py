@@ -103,7 +103,7 @@ class FakeMPState:
         self.console = FakeConsole()
         self._master = FakeMaster()
 
-    def master(self):
+    def master(self, target_sysid=-1):
         return self._master
 
 
@@ -195,6 +195,24 @@ class TestConcurrentFTP(unittest.TestCase):
         self.assertTrue(params.ftp_failed)
         self.assertFalse(params.ftp_started)
         self.assertFalse(self.ftp.workers)
+
+    def test_param_defaults_saved_per_vehicle(self):
+        with tempfile.TemporaryDirectory() as logdir:
+            self.mpstate.module = self.mpstate.public_modules.get
+            self.mpstate.logqueue = None
+            params = mavproxy_param.ParamState(
+                mavparm.MAVParmDict(), logdir, None, 'mav_2_1.parm', self.mpstate, (2, 1))
+            params.ftp_start()
+            worker = next(iter(self.ftp.workers.values()))
+            packed = (struct.pack('<HHHBB', 0x671c, 1, 1, 4, 0x30) +
+                      b'TEST' + struct.pack('<f', 1.5))
+            self.ftp.mavlink_packet(reply(worker.session, mavproxy_ftp.OP_OpenFileRO,
+                                         payload=struct.pack('<I', len(packed)), source_system=2))
+            worker.op_start -= 1  # Windows may measure this offline transfer as 0 seconds.
+            self.ftp.mavlink_packet(reply(worker.session, mavproxy_ftp.OP_BurstReadFile,
+                                         payload=packed, burst_complete=1, source_system=2))
+            self.assertEqual(sorted(p.name for p in Path(logdir).iterdir()),
+                             ['defaults_2_1.parm', 'mav_2_1.parm'])
 
     def test_param_ftp_accepts_packed_parameters(self):
         completed = []

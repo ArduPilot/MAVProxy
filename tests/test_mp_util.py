@@ -1,5 +1,7 @@
 '''conversions in mp_util'''
 
+import types
+
 from MAVProxy.modules.lib import mp_util
 
 
@@ -29,3 +31,18 @@ def test_wrap_360_stays_below_360():
     assert mp_util.wrap_360(-90) == 270
     assert mp_util.wrap_360(450) == 90
     assert mp_util.wrap_180(-360) == 0
+
+
+def test_link_for_system_prefers_the_selected_link():
+    selected = types.SimpleNamespace(sysid_state={1: None})
+    newest = types.SimpleNamespace(sysid_state={1: None, 2: None})
+
+    def master(target_sysid=-1):
+        return selected if target_sysid == -1 else newest
+
+    mpstate = types.SimpleNamespace(master=master)
+    # heard on the selected link, even if a newer heartbeat (perhaps
+    # from a companion computer) came on another
+    assert mp_util.link_for_system(mpstate, 1) is selected
+    # not heard on the selected link
+    assert mp_util.link_for_system(mpstate, 2) is newest
