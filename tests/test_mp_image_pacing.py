@@ -25,8 +25,9 @@ class ImagePacingTests(unittest.TestCase):
         def drain_input():
             # A final frame can outlive the GUI timer. Read through it so the
             # queue's feeder thread can finish before Python exits.
-            state.in_queue.put(None)
-            while state.in_queue.get(timeout=2) is not None:
+            end = mock.sentinel.end_of_input
+            state.in_queue.put(end)
+            while state.in_queue.get(timeout=2) is not end:
                 pass
 
         self.addCleanup(state.in_queue.close)
