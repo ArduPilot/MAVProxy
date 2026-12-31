@@ -31,6 +31,19 @@ def unhex(text):
         r'(?:^|\s)[0-9a-fA-F]{8,}: ([0-9a-fA-F ]{39})', text)))
 
 
+def packet_data(element):
+    """Read the hex dump from one ffprobe XML packet."""
+    if 'data' in element.attrib:
+        return unhex(element.attrib['data'])
+    # ffprobe 4.4 writes data="..." after the side_data_list closing tag,
+    # so ElementTree sees it as tail text instead of a packet attribute.
+    if len(element) and element[-1].tag == 'side_data_list':
+        tail = element[-1].tail or ''
+        if re.match(r'\s*data="', tail):
+            return unhex(tail)
+    return b''
+
+
 def packet_nals(packet, length_size, copy=True):
     packet = memoryview(packet)
     if length_size:
@@ -427,7 +440,7 @@ class VideoIndex:
                         video.seek(int(attrs['pos']))
                         packet = video.read(int(attrs['size']))
                     else:
-                        packet = unhex(attrs.get('data', ''))
+                        packet = packet_data(element)
                     if packet_stream in klv_ids:
                         timestamp = float(attrs.get('pts_time', 'nan'))
                         records = list(misb_records(packet))
