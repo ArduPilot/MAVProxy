@@ -14,6 +14,7 @@ import re
 from pymavlink import mavutil
 
 from MAVProxy.modules.lib import mp_module
+from MAVProxy.modules.lib import mp_settings
 # from MAVProxy.modules.lib.mp_settings import MPSetting
 from MAVProxy.modules.mavproxy_map import mp_slipmap
 from MAVProxy.modules.lib import mp_util
@@ -27,12 +28,26 @@ if mp_util.has_wxpython:
     from MAVProxy.modules.lib.mp_menu import MPMenuSubMenu
 
 
+def make_settings():
+    '''the module's settings'''
+    return mp_settings.MPSettings([
+        # polygons which say how high the volume they bound goes are drawn
+        # as that volume by maps which can draw one (the 3D map); otherwise
+        # they are lines like any other polygon
+        ('volumes', bool, False),
+    ])
+
+
 class KmlReadModule(mp_module.MPModule):
     def __init__(self, mpstate):
         super().__init__(mpstate, "kmlread", "Add kml or kmz layers to map", public=True)
+        self.kml_settings = make_settings()
         self.add_command('kml', self.cmd_param, "kml map handling",
                          ["<clear|snapwp|snapfence>",
-                          "<load> (FILENAME)", '<layers>'])
+                          "<load> (FILENAME)", '<layers>',
+                          'set (KMLSETTING)'])
+        self.add_completion_function('(KMLSETTING)',
+                                     self.kml_settings.completion)
 
         # allayers is all the loaded layers (slimap objects)
         # curlayers is only the layers displayed (checked) on the map (text list of layer names)
@@ -61,7 +76,7 @@ class KmlReadModule(mp_module.MPModule):
 
     def cmd_param(self, args):
         '''control kml reading'''
-        usage = "Usage: kml <clear | load (filename) | layers | toggle (layername) | colour (layername) (colour) | fence (inc|exc) (layername)> | snapfence | snapwp"  # noqa
+        usage = "Usage: kml <clear | load (filename) | layers | toggle (layername) | colour (layername) (colour) | fence (inc|exc) (layername)> | snapfence | snapwp | set"  # noqa
         if len(args) < 1:
             print(usage)
             return
@@ -85,6 +100,16 @@ class KmlReadModule(mp_module.MPModule):
             self.cmd_colour(args[1:])
         elif args[0] == "fence":
             self.fencekml(args[1:])
+        elif args[0] == "set":
+            before = [(name, self.kml_settings.get(name))
+                      for name in self.kml_settings.list()]
+            self.kml_settings.command(args[1:])
+            after = [(name, self.kml_settings.get(name))
+                     for name in self.kml_settings.list()]
+            if after != before:
+                # the objects are the same, but how a map draws them may
+                # not be
+                self.last_change += 1
         else:
             print(usage)
             return
@@ -197,6 +222,14 @@ class KmlReadModule(mp_module.MPModule):
         self.remove_map_object(layer)
         layer.set_colour((red, green, blue))
         self.add_map_object(layer)
+
+    def volume_ceiling(self, obj):
+        '''how high the volume a map object bounds goes, as kmlread.Polygon
+        has it, where the volumes setting asks for polygons to be drawn as
+        volumes; otherwise None'''
+        if not self.kml_settings.volumes:
+            return None
+        return getattr(obj, 'ceiling', None)
 
     def add_object_to_maps(self, obj):
         '''add an object to all maps'''
@@ -322,8 +355,12 @@ class KmlReadModule(mp_module.MPModule):
         self.curtextlayers = []
         self.menu_needs_refreshing = True
 
-    def add_polygon(self, name, coords, line_colour=None):
-        '''add a polygon to the KML list.  coords is a list of lat/lng tuples in degrees'''
+    def add_polygon(self, name, coords, line_colour=None, ceiling=None,
+                    folders=()):
+        '''add a polygon to the KML list.  coords is a list of lat/lng tuples in degrees.
+        ceiling is how high the volume it bounds goes, as kmlread.Polygon
+        has it, and folders the folders it was in: the 3D map draws it as a
+        volume where it has a ceiling'''
         self.snap_points.extend(coords)
 
         # print("Adding " + name)
@@ -337,6 +374,10 @@ class KmlReadModule(mp_module.MPModule):
             linewidth=2,
             colour=line_colour,
         )
+        # for the 3D map, which mirrors these
+        curpoly.kml_name = name
+        curpoly.ceiling = ceiling
+        curpoly.kml_folders = list(folders)
         self.add_map_object(curpoly)
         self.allayers.append(curpoly)
         self.curlayers.append(layer_name)
@@ -365,7 +406,8 @@ class KmlReadModule(mp_module.MPModule):
 
             # and place any polygons on the map
             if isinstance(point, kmlread.Polygon):
-                self.add_polygon(point.name, point.vertexes, point.line_colour)
+                self.add_polygon(point.name, point.vertexes, point.line_colour,
+                                 ceiling=point.ceiling, folders=point.folders)
 
             # and points - barrell image and text
             if isinstance(point, kmlread.Point):
