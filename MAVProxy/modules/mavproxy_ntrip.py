@@ -119,6 +119,14 @@ class NtripModule(mp_module.MPModule):
                     link.mav.gps_rtcm_data_send(flags | (fragment<<1), frag_len, send_data)
             fragment += 1
             blen -= frag_len
+        # ArduPilot only knows a fragmented message is complete when it gets a
+        # fragment shorter than 180 bytes (or all 4 fragments), so a message of
+        # exactly 360 or 540 bytes needs a trailing zero-length fragment, as the
+        # DGPS module sends
+        if total_len > 180 and total_len % 180 == 0 and fragment < 4:
+            for link in links:
+                for d in range(self.ntrip_settings.sendmul):
+                    link.mav.gps_rtcm_data_send(flags | (fragment<<1), 0, bytearray(180))
         self.pkt_count += 1
 
         now = time.time()
