@@ -21,6 +21,18 @@ class ImagePacingTests(unittest.TestCase):
         with mock.patch.object(mp_image.multiproc, 'Process'):
             state = mp_image.MPImage(title='MPImage pacing test', width=640,
                                      height=360, auto_fit=True, fps=60)
+
+        def drain_input():
+            # A final frame can outlive the GUI timer. Read through it so the
+            # queue's feeder thread can finish before Python exits.
+            end = mock.sentinel.end_of_input
+            state.in_queue.put(end)
+            while state.in_queue.get(timeout=2) is not end:
+                pass
+
+        self.addCleanup(state.in_queue.close)
+        self.addCleanup(state.out_queue.close)
+        self.addCleanup(drain_input)
         painted = []
         original = mp_widgets.ImagePanel.on_paint
         started = time.monotonic()
@@ -62,5 +74,3 @@ class ImagePacingTests(unittest.TestCase):
         self.assertGreaterEqual(len(layouts), 4)
         self.assertLessEqual(len(layouts), 7)
         print('Painted %u distinct frames after warmup; %u periodic layout reports' % (len(painted), len(layouts)))
-        state.in_queue.close()
-        state.out_queue.close()
