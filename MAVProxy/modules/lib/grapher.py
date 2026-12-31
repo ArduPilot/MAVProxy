@@ -19,6 +19,7 @@ from pymavlink.mavextra import *
 import matplotlib.pyplot as plt
 from pymavlink import mavutil
 import threading
+from collections import ChainMap
 import numpy as np
 
 MAVGRAPH_DEBUG = 'MAVGRAPH_DEBUG' in os.environ
@@ -854,18 +855,30 @@ class MavGraph(object):
             pass
 
         all_messages = {}
+        # the condition uses the messages of the system being graphed, and
+        # all_messages for types which that system does not send
+        condition_messages = {}
+
+        # opening a DataFlash log leaves the messages it indexed behind
+        if hasattr(mlog, 'rewind'):
+            mlog.rewind()
 
         while True:
-            msg = mlog.recv_match(type=self.msg_types)
+            msg = mlog.recv_match(type=self.msg_types | self.condition_types)
             if msg is None:
                 break
             mtype = msg.get_type()
             if not mtype in all_messages or not isinstance(all_messages[mtype],dict):
                 all_messages[mtype] = msg
+            condition_vars = all_messages
+            if self.condition and hasattr(msg, 'get_srcSystem'):
+                system_messages = condition_messages.setdefault(msg.get_srcSystem(), {})
+                mavutil.add_message(system_messages, mtype, msg)
+                condition_vars = ChainMap(system_messages, all_messages)
             if mtype not in self.msg_types:
                 continue
             if self.condition:
-                if not mavutil.evaluate_condition(self.condition, all_messages):
+                if not mavutil.evaluate_condition(self.condition, condition_vars):
                     continue
             tdays = timestamp_to_days(msg._timestamp, self.timeshift)
 
@@ -934,6 +947,12 @@ class MavGraph(object):
             self.axes.append(1)
             self.first_only.append(False)
             self.units.append(None)
+
+        # messages used only by the condition have to be read as well, but
+        # they are not graphed
+        self.condition_types = set()
+        if self.condition:
+            self.condition_types = set(re.findall(re_caps, self.condition))
 
         timeshift = self.timeshift
 
