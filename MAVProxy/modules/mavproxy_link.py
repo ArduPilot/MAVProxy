@@ -28,6 +28,7 @@ else:
 
 from MAVProxy.modules.lib import mp_module
 from MAVProxy.modules.lib import mp_util
+from MAVProxy.modules.lib.link_loss import LinkLoss
 
 if mp_util.has_wxpython:
     from MAVProxy.modules.lib.mp_menu import MPMenuCallTextDialog
@@ -171,7 +172,7 @@ class LinkModule(mp_module.MPModule):
                                   str(self.status.counters['MasterIn'][master.linknum]) + "," +
                                   str(self.status.bytecounters['MasterIn'][master.linknum].total()) + "," +
                                   str(linkdelay) + "," +
-                                  str(round(master.packet_loss(), 3)) + "\n")
+                                  str(round(master.fc_loss.percent(), 3)) + "\n")
 
         # update outstanding TimeSyncRequest objects.  Reap any which
         # are past their use-by date:
@@ -329,14 +330,17 @@ class LinkModule(mp_module.MPModule):
             except AttributeError:
                 # some mav objects may not have a "signing" attribute
                 pass
-            print("link %s %s (%u packets, %u bytes, %.2fs delay, %u lost, %.1f%% loss, rate:%uB/s%s)" % (
+            fc = master.fc_loss
+            loss = "FC n/a"
+            if fc.received:
+                loss = "FC %u packets, %u lost, %.3f%% loss" % (fc.received, fc.lost, fc.percent())
+            print("link %s %s (%u packets, %u bytes, %.2fs delay, %s, rate:%uB/s%s)" % (
                 self.link_label(master),
                 status,
                 self.status.counters['MasterIn'][master.linknum],
                 self.status.bytecounters['MasterIn'][master.linknum].total(),
                 linkdelay,
-                master.mav_loss,
-                master.packet_loss(),
+                loss,
                 self.status.bytecounters['MasterIn'][master.linknum].rate(),
                 sign_string,
             ))
@@ -348,6 +352,7 @@ class LinkModule(mp_module.MPModule):
             self.status.bytecounters['MasterIn'][master.linknum].__init__()
             master.mav_loss = 0
             master.mav_count = 0
+            master.fc_loss = LinkLoss()
 
     def cmd_alllinks(self, args):
         '''send command on all links'''
@@ -431,6 +436,7 @@ class LinkModule(mp_module.MPModule):
         if hasattr(conn.mav, 'set_send_callback'):
             conn.mav.set_send_callback(self.master_send_callback, conn)
         conn.linknum = len(self.mpstate.mav_master)
+        conn.fc_loss = LinkLoss()
         conn.linkerror = False
         conn.link_delayed = False
         conn.last_heartbeat = 0
@@ -587,6 +593,8 @@ class LinkModule(mp_module.MPModule):
             self.status.highest_msec[highest_msec_key] = msec
             for mm in self.mpstate.mav_master:
                 mm.link_delayed = False
+                if compid == mavutil.mavlink.MAV_COMP_ID_AUTOPILOT1 and sysid in mm.fc_loss.vehicles:
+                    mm.fc_loss.vehicles[sysid].restart()
                 mm.highest_msec[highest_msec_key] = msec
             return
 
@@ -1074,11 +1082,13 @@ class LinkModule(mp_module.MPModule):
 
         if mtype in activityPackets:
             if master.linkerror:
+                master.fc_loss.restart()
                 master.linkerror = False
                 self.say("link %s OK" % (self.link_label(master)))
             self.status.last_message = time.time()
             master.last_message = self.status.last_message
 
+        master.fc_loss.update(m)
         if master.link_delayed and self.mpstate.settings.checkdelay:
             # don't process delayed packets that cause double reporting
             if mtype in delayedPackets:
