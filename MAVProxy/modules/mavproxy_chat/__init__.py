@@ -65,6 +65,13 @@ class chat(mp_module.MPModule):
     def show(self):
         self.chat_window.show()
 
+    def unload(self):
+        chat_window = getattr(self, 'chat_window', None)
+        if chat_window is not None:
+            chat_window.close()
+        self.command_ack_waiting.clear()
+        super().unload()
+
     # handle mavlink packet
     def mavlink_packet(self, m):
         if m.get_type() == 'COMMAND_ACK':

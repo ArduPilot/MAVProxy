@@ -104,7 +104,10 @@ class chat_window():
     # close the chat window
     # this is called when the module is unloaded
     def close(self):
-        self.frame.Close()
+        self.chat_openai.stop()
+        chat_voice_to_text.stop_recording[0] = True
+        wx.CallAfter(self.apikey_frame.Close)
+        wx.CallAfter(self.frame.Close)
 
     # menu set API key handling.  Shows the API key input window
     def menu_set_api_key_show(self, event):

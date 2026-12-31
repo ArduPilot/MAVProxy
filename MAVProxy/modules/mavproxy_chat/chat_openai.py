@@ -13,7 +13,7 @@ from pymavlink import mavutil
 import time
 import re
 from datetime import datetime
-from threading import Thread, Lock
+from threading import Thread, Lock, Event
 from typing_extensions import override
 import json
 import math
@@ -72,6 +72,7 @@ class chat_openai():
 
         # wakeup timer array
         self.wakeup_schedule = []
+        self.stop_event = Event()
         self.thread = Thread(target=self.check_wakeup_timers)
         self.thread.start()
 
@@ -737,10 +738,13 @@ class chat_openai():
         # return number deleted and remaining
         return "delete_wakeup_timers: deleted " + str(num_timers_deleted) + " timers, " + str(len(self.wakeup_schedule)) + " remaining" # noqa
 
+    def stop(self):
+        self.stop_event.set()
+
     # check if any wakeup timers have expired and send messages if they have
     # this function never returns so it should be called from a new thread
     def check_wakeup_timers(self):
-        while True:
+        while not self.stop_event.is_set():
             # wait for one second
             time.sleep(1)
 
