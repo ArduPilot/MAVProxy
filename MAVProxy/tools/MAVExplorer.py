@@ -187,9 +187,14 @@ class MEState(object):
         '''watch for piped data from save dialog'''
         try:
             while True:
-                graph_rec = self.parent_pipe_recv_graph.recv()
-                if graph_rec is not None:
-                    mestate.input_queue.put(graph_rec)
+                # Keep log-backed messages in the parent. The editor only sends expressions.
+                expressions = self.parent_pipe_recv_graph.recv()
+                for expression in expressions:
+                    if expression_ok(expression, self.status.msgs):
+                        self.input_queue.put('graph ' + expression)
+                        break
+                else:
+                    self.console.writeln('Invalid graph expressions')
                 time.sleep(0.1)
         except EOFError:
             pass
@@ -1646,19 +1651,12 @@ def save_graph(graphdef):
 def save_callback(operation, graphdef):
     '''callback from save thread'''
     if operation == 'test':
-        for e in graphdef.expressions:
-            if e is None:
-                continue
-            if expression_ok(e, msgs):
-                graphdef.expression = e
-                pipe_graph_input.send('graph ' + graphdef.expression)
-                return
-        pipe_console_input.send('Invalid graph expressions')
+        pipe_graph_input.send(graphdef.expressions)
         return
     if operation == 'save':
         save_graph(graphdef)
 
-def save_process(MAVExpLastGraph, child_pipe_console_input, child_pipe_graph_input, statusMsgs):
+def save_process(MAVExpLastGraph, child_pipe_console_input, child_pipe_graph_input):
     '''process for saving a graph'''
     from MAVProxy.modules.lib import wx_processguard
     from MAVProxy.modules.lib.wx_loader import wx
@@ -1672,11 +1670,6 @@ def save_process(MAVExpLastGraph, child_pipe_console_input, child_pipe_graph_inp
     global pipe_graph_input
     pipe_graph_input = child_pipe_graph_input
     
-    #The valid expression messages, required to
-    #validate the expression in the dialog box
-    global msgs
-    msgs = statusMsgs
-    
     app = wx.App(False)
     if MAVExpLastGraph.description is None:
         MAVExpLastGraph.description = ''
@@ -1688,7 +1681,8 @@ def save_process(MAVExpLastGraph, child_pipe_console_input, child_pipe_graph_inp
 
 def cmd_save(args):
     '''save a graph'''
-    child = multiproc.Process(target=save_process, args=[mestate.last_graph, mestate.child_pipe_send_console, mestate.child_pipe_send_graph, mestate.status.msgs])
+    child = multiproc.Process(target=save_process,
+                              args=[mestate.last_graph, mestate.child_pipe_send_console, mestate.child_pipe_send_graph])
     child.start()
     
 # events from EV messages, taken from AP_Logger.h
