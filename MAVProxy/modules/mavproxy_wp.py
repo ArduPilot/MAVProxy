@@ -178,17 +178,17 @@ class WPModule(mission_item_protocol.MissionItemProtocolModule):
             print("Not a nav command")
             return
         (newlat, newlon) = mp_util.gps_newpos(home.x, home.y, bearing, dist)
-        wp.x = newlat
-        wp.y = newlon
+        if isinstance(wp, mavutil.mavlink.MAVLink_mission_item_int_message):
+            wp.x = int(newlat * 1e7)
+            wp.y = int(newlon * 1e7)
+        else:
+            wp.x = newlat
+            wp.y = newlon
         wp.target_system    = self.target_system
         wp.target_component = self.target_component
         self.wploader.set(wp, idx)
 
-        self.loading_waypoints = True
-        self.loading_waypoint_lasttime = time.time()
-        self.master.mav.mission_write_partial_list_send(self.target_system,
-                                                        self.target_component,
-                                                        idx, idx+1)
+        self.send_single_waypoint(idx)
         print("Moved WP %u %.1fm bearing %.1f from home" % (idx, dist, bearing))
 
     def commands(self):
