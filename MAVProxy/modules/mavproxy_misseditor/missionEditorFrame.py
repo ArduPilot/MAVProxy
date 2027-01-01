@@ -372,7 +372,9 @@ class MissionEditorFrame(wx.Frame):
     def __set_properties(self):
         # begin wxGlade: MissionEditorFrame.__set_properties
         self.SetTitle("Mission Editor")
-        self.SetSize((820, 480))
+        # Leave room through the Down column, including row labels and the scrollbar.
+        width = 820 if self.read_only else 960
+        self.SetSize((min(width, wx.GetClientDisplayRect().width), 480))
         self.label_sync_state.SetForegroundColour(wx.Colour(255, 0, 0))
         self.label_sync_state.SetFont(wx.Font(14, wx.DEFAULT, wx.NORMAL, wx.NORMAL, 0, "Droid Sans"))
         self.text_ctrl_wp_radius.SetMinSize((50, 27))
