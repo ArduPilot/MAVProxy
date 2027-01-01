@@ -117,3 +117,37 @@ def test_aircraft_unchanged(module_and_map):
     module.add_vehicle(vehicle_state(icao, 1))
     assert "ADSB-%d" % icao in fake_map.positions
     assert module.threat_vehicles["ADSB-%d" % icao].state["emitter_type"] == 1
+
+
+@pytest.mark.parametrize("first,other,prefix", [(1, 255, "ADSB"), (255, 1, "OA")])
+def test_track_limit_keeps_updates_and_separates_sources(module_and_map, first, other, prefix, capsys):
+    module, fake_map = module_and_map
+    module.max_tracks_per_source = 2
+    module.get_time = lambda: 10.0
+    module.add_vehicle(vehicle_state(0, first))
+    active = module.threat_vehicles[prefix + "-0"]
+    active.is_evading_threat = True
+    for address in range(1, 10):
+        module.add_vehicle(vehicle_state(address, first))
+
+    assert len(module.threat_vehicles) == 2
+    assert capsys.readouterr().out.count("track limit") == 1
+    assert prefix + "-2" not in fake_map.positions
+    assert prefix + "-2:circle" not in fake_map.objects
+
+    for address in range(3):
+        module.add_vehicle(vehicle_state(address, other))
+    assert len(module.threat_vehicles) == 4
+    assert "OA-0" in module.threat_vehicles
+    assert "ADSB-0" in module.threat_vehicles
+
+    module.get_time = lambda: 14.0
+    module.add_vehicle(vehicle_state(0, first, callsign="UPDATED"))
+    assert active.is_evading_threat
+    assert active.state["callsign"] == "UPDATED"
+    module.get_time = lambda: 16.0
+    module.check_threat_timeout()
+    assert module.threat_vehicles == {prefix + "-0": active}
+    assert prefix + "-1" not in fake_map.objects
+    module.add_vehicle(vehicle_state(2, first))
+    assert prefix + "-2" in module.threat_vehicles
