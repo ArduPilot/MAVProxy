@@ -82,16 +82,22 @@ class SilvusModule(mp_module.MPModule):
         alt = gps.alt * 1.0e-3
         nsat = gps.satellites_visible
         hdop = gps.eph/100.0
-        fix = gps.fix_type
+        # NMEA GGA fix quality: 1 is a plain GPS fix
+        quality = {
+            mavutil.mavlink.GPS_FIX_TYPE_DGPS: 2,
+            mavutil.mavlink.GPS_FIX_TYPE_RTK_FLOAT: 5,
+            mavutil.mavlink.GPS_FIX_TYPE_RTK_FIXED: 4,
+        }.get(gps.fix_type, 1)
         speed = ((gps.vel/100.0)/1852.0)*3600 # knots
         course = gps.cog/100.0
 
         output = ""
-        utc_sec = now_time
-        tm_t = time.gmtime(utc_sec)
+        # round to whole milliseconds first so 59.9996 seconds carries
+        # into the next minute instead of printing as 60.000
+        utc_msec = int(round(now_time * 1000))
+        tm_t = time.gmtime(utc_msec // 1000)
         dstr = "%02d%02d%02d" % (tm_t.tm_mday, tm_t.tm_mon, tm_t.tm_year % 100)
-        subsecs = utc_sec - int(utc_sec);
-        tstr = "%02d%02d%05.3f" % (tm_t.tm_hour, tm_t.tm_min, tm_t.tm_sec + subsecs)
+        tstr = "%02d%02d%02d.%03d" % (tm_t.tm_hour, tm_t.tm_min, tm_t.tm_sec, utc_msec % 1000)
         deg = abs(lat)
         minutes = (deg - int(deg))*60
         latstr = "%02d%08.5f,%c" % (int(deg), minutes, 'S' if lat < 0 else 'N')
@@ -99,10 +105,11 @@ class SilvusModule(mp_module.MPModule):
         minutes = (deg - int(deg))*60
         lonstr = "%03d%08.5f,%c" % (int(deg), minutes, 'W' if lon < 0 else 'E')
 
-        gga = "$GPGGA,%s,%s,%s,%01d,%02d,%04.1f,%07.2f,M,0.0,M,," % (tstr, latstr, lonstr, fix, nsat, hdop, alt)
+        gga = "$GPGGA,%s,%s,%s,%01d,%02d,%04.1f,%07.2f,M,0.0,M,," % (tstr, latstr, lonstr, quality, nsat, hdop, alt)
         output = output + gga + self.nmea_checkstr(gga)
 
-        rmc = "$GPRMC,%s,%s,%s,%s,%.2f,%.2f,%s,," % (tstr, fix, latstr, lonstr, speed, course, dstr)
+        # status is always A (valid): we returned above without a 3D fix
+        rmc = "$GPRMC,%s,A,%s,%s,%.2f,%.2f,%s,," % (tstr, latstr, lonstr, speed, course, dstr)
         output = output + rmc + self.nmea_checkstr(rmc)
 
         if self.silvus_settings.debug > 1:
