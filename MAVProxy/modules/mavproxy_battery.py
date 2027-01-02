@@ -49,6 +49,12 @@ class BatteryModule(mp_module.MPModule):
         ncells = "numcells" + self.idstr(id)
         return self.settings.get_setting(ncells).value
 
+    def current_display(self, id):
+        current = self.current_battery.get(id)
+        if current is None:
+            return "N/A"
+        return "%.1fA" % current
+
     def cmd_bat(self, args):
         '''show battery levels'''
         if 0 not in self.battery_level:
@@ -57,10 +63,10 @@ class BatteryModule(mp_module.MPModule):
         print("Flight battery:   %u%%" % self.battery_level[0])
         for id in range(9):
             if self.numcells(id) != 0 and id in self.voltage_level:
-                print("Bat%u %.2f V/cell for %u cells %.1fA %.2f%%" % (id+1,
+                print("Bat%u %.2f V/cell for %u cells %s %.2f%%" % (id+1,
                                                                         self.per_cell[id],
                                                                         self.numcells(id),
-                                                                        self.current_battery[id],
+                                                                        self.current_display(id),
                                                                         self.battery_level[id]))
 
     def battery_report(self):
@@ -81,17 +87,17 @@ class BatteryModule(mp_module.MPModule):
                     battery_string += 'Batt%u: %.2fV*%uS ' % (id+1, self.per_cell[id], self.numcells(id))
                     continue
                 if batt_mon >= 4:
-                    battery_string += 'Batt%u: %u%%/%.2fV*%uS %.1fA ' % (id+1, self.battery_level[id], self.per_cell[id], self.numcells(id), self.current_battery[id])
+                    battery_string += 'Batt%u: %u%%/%.2fV*%uS %s ' % (id+1, self.battery_level[id], self.per_cell[id], self.numcells(id), self.current_display(id))
                     continue
 
             #show full battery voltage when number of cells is not set
             if batt_mon == 3:
                 battery_string += 'Batt%u: %.2fV ' % (id+1, self.voltage_level[id])
             elif batt_mon >= 4:
-                battery_string += 'Batt%u: %u%%/%.2fV %.1fA ' % (id+1,
+                battery_string += 'Batt%u: %u%%/%.2fV %s ' % (id+1,
                                                                    self.battery_level[id],
                                                                    self.voltage_level[id],
-                                                                   self.current_battery[id])
+                                                                   self.current_display(id))
         self.console.set_status('Battery', battery_string, row=1)
 
         # only announce first battery
@@ -128,7 +134,10 @@ class BatteryModule(mp_module.MPModule):
         for vraw in BATTERY_STATUS.voltages_ext:
             if vraw != 0:
                 self.voltage_level[id] += vraw * 0.001
-        self.current_battery[id] = BATTERY_STATUS.current_battery*0.01
+        if BATTERY_STATUS.current_battery == -1:
+            self.current_battery[id] = None
+        else:
+            self.current_battery[id] = BATTERY_STATUS.current_battery*0.01
         if self.numcells(id) > 0:
             self.per_cell[id] = self.voltage_level[id] / self.numcells(id)
 
