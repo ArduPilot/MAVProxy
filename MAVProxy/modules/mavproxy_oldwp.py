@@ -1135,6 +1135,11 @@ class WPModule(mp_module.MPModule):
             target = 2
         else:
             target = 1
+        last = loader.wp(loader.count()-1)
+        if (last.command == mavutil.mavlink.MAV_CMD_DO_JUMP and
+                last.param1 == target and last.param2 == -1):
+            print("Mission is already looped")
+            return
         wp = mavutil.mavlink.MAVLink_mission_item_message(0, 0, 0, 0, mavutil.mavlink.MAV_CMD_DO_JUMP,
                                                           0, 1, target, -1, 0, 0, 0, 0, 0)
         loader.add(wp)
