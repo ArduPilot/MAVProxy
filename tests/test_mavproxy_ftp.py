@@ -291,6 +291,38 @@ class TestConcurrentFTP(unittest.TestCase):
         self.assertEqual(completed, [b'12345678'])
         self.assertFalse(self.ftp.workers)
 
+    def test_vehicle_assigned_session_is_adopted(self):
+        completed = []
+        self.ftp.next_session = 137
+        worker = self.ftp.cmd_get(['/camera.xml'],
+                                  callback=lambda fh: completed.append(fh.read()))
+        self.assertEqual(worker.session, 137)
+        self.ftp.mavlink_packet(reply(0, mavproxy_ftp.OP_OpenFileRO, seq=1,
+                                     payload=struct.pack('<I', 8)))
+        self.assertEqual(worker.session, 0)
+        self.assertIn(0, self.ftp.workers)
+        self.assertNotIn(137, self.ftp.workers)
+        self.ftp.mavlink_packet(reply(0, mavproxy_ftp.OP_BurstReadFile, seq=2,
+                                     payload=b'12345678', burst_complete=1))
+        self.assertEqual(completed, [b'12345678'])
+        self.assertFalse(self.ftp.workers)
+
+    def test_ambiguous_vehicle_session_reply_is_dropped(self):
+        self.ftp.next_session = 0
+        first = self.ftp.cmd_get(['/first.xml'])
+        second = self.ftp.cmd_get(['/second.xml'])
+        self.assertEqual((first.session, second.session), (0, 1))
+        self.ftp.next_session = 200
+        third = self.ftp.cmd_get(['/third.xml'])
+        self.assertEqual(third.session, 200)
+        # All three workers await an OpenFileRO ACK at seq 1; a session-9
+        # reply cannot be attributed to any one of them.
+        self.ftp.mavlink_packet(reply(9, mavproxy_ftp.OP_OpenFileRO, seq=1,
+                                     payload=struct.pack('<I', 1)))
+        self.assertEqual(set(self.ftp.workers), {0, 1, 200})
+        self.assertEqual(first.session, 0)
+        self.assertEqual(third.session, 200)
+
     def test_idle_status_keeps_script_compatible_wording(self):
         output = io.StringIO()
         with contextlib.redirect_stdout(output):
