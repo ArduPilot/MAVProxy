@@ -1612,6 +1612,34 @@ class FTPModule(mp_module.MPModule):
         heapq.heappush(self.tx_delay_queue,
                        (deadline, self.delay_sequence, worker, args))
 
+    def _vehicle_session_worker(self, m, session):
+        '''Route a reply that carries a vehicle-assigned session number.
+
+        The FTP spec lets the vehicle allocate the session number in its
+        replies (PX4 always uses 0).  Match the reply to the worker whose
+        last request it answers, then adopt the returned session so later
+        packets route normally.
+        '''
+        try:
+            (seq, _, _, _, req_opcode, _, _, _) = struct.unpack(
+                "<HBBBBBBI", bytearray(m.payload[0:12]))
+        except (struct.error, TypeError):
+            return None
+        candidates = [
+            worker for worker in self.workers.values()
+            if worker.last_op is not None and
+            (seq - 1) % 256 == worker.last_op.seq and
+            req_opcode == worker.last_op.opcode
+        ]
+        if len(candidates) != 1:
+            return None
+        worker = candidates[0]
+        if self.workers.get(worker.session) is worker:
+            del self.workers[worker.session]
+        worker.session = session
+        self.workers[session] = worker
+        return worker
+
     def _packet_worker(self, m):
         try:
             session = m.payload[2]
@@ -1619,7 +1647,9 @@ class FTPModule(mp_module.MPModule):
             return None
         worker = self.workers.get(session)
         if worker is None:
-            return None
+            worker = self._vehicle_session_worker(m, session)
+            if worker is None:
+                return None
         try:
             source_system = m.get_srcSystem()
             source_component = m.get_srcComponent()
