@@ -15,7 +15,6 @@ from pymavlink import mavutil
 from MAVProxy.modules.lib import mp_module
 from MAVProxy.modules.lib import mp_util
 
-from signal import signal
 from subprocess import PIPE, Popen
 
 
@@ -67,10 +66,7 @@ def run_command(args, cwd=None, shell=False, timeout=None, env=None):
             break
         if timeout is not None and time.time() > tstart + timeout:
             print("timeout in process %u" % p.pid)
-            try:
-                os.kill(p.pid, signal.SIGKILL)
-            except OSError:
-                pass
+            p.kill()
             p.wait()
     return buf.getvalue()
 
